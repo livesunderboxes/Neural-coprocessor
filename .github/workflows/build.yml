@@ -360,8 +360,10 @@ jobs:
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          cl /nologo /std:c++17 /EHsc /O2 /W3 tests\pack_test.cpp src\pack.cpp src\gpu0_stage.cpp /Fe:pack_test.exe /link d3d12.lib dxgi.lib || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 tests\pack_test.cpp src\pack.cpp src\lanes.cpp src\gpu0_stage.cpp /Fe:pack_test.exe /link d3d12.lib dxgi.lib || exit /b 1
           pack_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX /I src tests\lanes_test.cpp src\lanes.cpp src\pack.cpp src\gpu0_stage.cpp /Fe:lanes_test.exe /link d3d12.lib dxgi.lib || exit /b 1
+          lanes_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_test.cpp /Fe:auto_cap_test.exe || exit /b 1
           auto_cap_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_live_test.cpp src\auto_cap.cpp /Fe:auto_cap_live_test.exe /link winmm.lib || exit /b 1

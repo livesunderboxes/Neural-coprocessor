@@ -9535,6 +9535,7 @@ namespace
         UINT64 payload_bytes = 0, slot_bytes = 0;
         bool pk_check_off = false;         // PK3: MVecCheck=0, read at the arm
         bool pack_on = false;              // PK1: the colour region holds a packed picture (both halves are up)
+        bool lanes_on = false;             // PK5: the depth region holds depth and vectors packed together (both halves are up)
         UINT width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
@@ -12112,8 +12113,9 @@ namespace {
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
         mgpu::pack::dec_release();   // PK1: same point, same reason
+        mgpu::lanes::dec_release();  // PK5: same point, same reason
         mgpu::lanedump::release();   // PK4: same point, same reason
-        s.pack_on = false;
+        s.pack_on = false; s.lanes_on = false;
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
         if (s.vr_pso   != nullptr) { s.vr_pso->Release();   s.vr_pso   = nullptr; }
@@ -15374,13 +15376,14 @@ namespace
         // became wrong.
         if (SUCCEEDED(h) && s.depth_mode != 0 && s.depth_w != 0 && s.depth_h != 0)
         {
+            // PK5: unpacked by a shader, and no copy has touched them before its first barrier: they rest where tex_in does
+            const D3D12_RESOURCE_FLAGS lf = s.lanes_on ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+            const D3D12_RESOURCE_STATES ls = s.lanes_on ? s.tex_in_rest : D3D12_RESOURCE_STATE_COPY_DEST;
             h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
-                         D3D12_RESOURCE_FLAG_NONE,
-                         D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[0]);
+                         lf, ls, &s.tex_depth[0]);
             if (SUCCEEDED(h))
                 h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
-                             D3D12_RESOURCE_FLAG_NONE,
-                             D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
+                             lf, ls, &s.tex_depth[1]);
         }
 
         // ---- R78: the MVec pair, at the GAME'S velocity size and format ----
@@ -15396,13 +15399,15 @@ namespace
         // a 1440p display extent, so a colour-only run does not pay for it.
         if (SUCCEEDED(h) && s.mvec_mode == 3 && s.mvec_w != 0 && s.mvec_h != 0)
         {
+            const D3D12_RESOURCE_FLAGS lf = s.lanes_on ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;   // PK5, as depth's
+            const D3D12_RESOURCE_STATES ls = s.lanes_on ? s.tex_in_rest : D3D12_RESOURCE_STATE_COPY_DEST;
             h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
-                         D3D12_RESOURCE_FLAG_NONE,
-                         D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_mvec_r[0]);
+                         lf, ls, &s.tex_mvec_r[0]);
             if (SUCCEEDED(h))
                 h = make_tex(ndev, s.mvec_w, s.mvec_h, (DXGI_FORMAT)s.mvec_format,
-                             D3D12_RESOURCE_FLAG_NONE,
-                             D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_mvec_r[1]);
+                             lf, ls, &s.tex_mvec_r[1]);
+            if (SUCCEEDED(h) && s.lanes_on)
+                for (unsigned li = 0; li < 2u; ++li) mgpu::lanes::dec_bind(li, s.tex_depth[li], s.tex_mvec_r[li]);
             // D2.0 NR2: the kept copy, same description as the pair. Always in
             // mode 3 so the panel can switch the fix on live; one more texture
             // of the pair's size. Rests in NON_PIXEL_SHADER_RESOURCE.
@@ -15428,6 +15433,7 @@ namespace
             else if (s.mvec_mode != 3 || s.tex_mvec_r[0] == nullptr || s.tex_mvec_r[1] == nullptr ||
                      s.mvec_w == 0u || s.mvec_h == 0u)
                 why = "the game's own motion vectors are not transported (MVec mode 3)";
+            else if (s.lanes_on) why = "the vectors cross packed (PackLanes=1), and the chain reads raw ones of earlier frames";   // PK5
             if (why == nullptr && !cv_arm(s, ndev)) why = "it could not be built (see above)";
             if (why != nullptr)
             {
@@ -21870,9 +21876,31 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         pk.tail_off = ((SEAL_STRIDE + s.payload_bytes + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;   // where the first region after colour starts
         if (pk.tail_off > s.slot_bytes) pk.tail_off = s.slot_bytes;
         const bool pk_try = s.copy_queue && !ini_read_srgb_input() && mgpu::pack::wanted();
-        s.pack_on = false;
+        s.pack_on = false; s.lanes_on = false;
+        // PK5 (PackLanes=1 only): depth and vectors, the same way and decided again in the same place
+        mgpu::lanes::geom lg{};
+        lg.w = s.depth_fp.Footprint.Width; lg.h = s.depth_fp.Footprint.Height;
+        lg.depth_pitch = s.depth_fp.Footprint.RowPitch; lg.mvec_pitch = s.mvec_fp2.Footprint.RowPitch;
+        lg.depth_fmt = s.depth_fp.Footprint.Format; lg.mvec_fmt = s.mvec_fp2.Footprint.Format;
+        lg.depth_off = s.depth_off; lg.mvec_off = s.mvec_off; lg.end = s.mvec_off + s.mvec_bytes2; lg.away = s.depth_inverted == 0u;
+        bool lanes_try = mgpu::lanes::wanted();
+        if (lanes_try)
+        {
+            const char *no = !s.copy_queue ? "it needs CopyQueue=1 or 2" :
+                (s.depth_mode == 0 || s.depth_bytes == 0 || s.mvec_mode != 3 || s.mvec_bytes2 == 0) ? "this run does not carry both depth and vectors" :
+                (s.mvec_fp2.Footprint.Width != lg.w || s.mvec_fp2.Footprint.Height != lg.h) ? "depth and vectors differ in size" :
+                !mgpu::lanes::fits(lg) ? "their format is not one it can pack" :
+                (s.mvec2_off != 0 || s.latch_k_ini != 0u || s.sc_on != 0u) ? "MVecBarrierSource=2, MVecLatchOffset and StrobeCalib read raw vectors" : nullptr;
+            if (no != nullptr)
+            {
+                snprintf(line, sizeof line, "[MGPU][PK5] PackLanes=1 but %s (depth %ux%u fmt=%d, vectors %ux%u fmt=%d) - OFF for this run, both are copied as they are.", no,
+                         lg.w, lg.h, (int)lg.depth_fmt, s.mvec_fp2.Footprint.Width, s.mvec_fp2.Footprint.Height, (int)lg.mvec_fmt);
+                mgpu::diag::warn(line);
+                lanes_try = false;
+            }
+        }
         s.pk_check_off = ini_read_sr_int("MVecCheck", 1, 0, 1) == 0;   // PK3
-        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr);
+        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr, lanes_try ? &lg : nullptr);
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
         mgpu::autocap::arm();   // PK3 (FrameCapAuto=1)
         // R300h (T1.16a, Gpu0Timers=1 only): GPU 0 timestamps on the game's device. A failure only turns
@@ -22085,17 +22113,25 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 }
             }
             // PK1: both halves or neither. Nothing has been produced yet, so the staging ring can simply be built again raw.
-            if (SUCCEEDED(h) && mgpu::pack::enc_active())
+            // PK5 is decided with it: the two are independent, and one of them failing leaves the other as it is.
+            const bool pk_enc = SUCCEEDED(h) && mgpu::pack::enc_active(), lanes_enc = SUCCEEDED(h) && mgpu::lanes::enc_active();
+            if (pk_enc || lanes_enc)
             {
-                s.pack_on = s.copy_queue && mgpu::pack::dec_arm(ndev, pk, nr_linear_format(s.format));
-                if (!s.pack_on)
+                s.pack_on = pk_enc && s.copy_queue && mgpu::pack::dec_arm(ndev, pk, nr_linear_format(s.format));
+                s.lanes_on = lanes_enc && s.copy_queue && mgpu::lanes::dec_arm(ndev, lg);
+                if (s.pack_on != pk_enc || s.lanes_on != lanes_enc)
                 {
-                    mgpu::diag::warn("[MGPU][PK1] the unpacking half is not up - PackColor OFF for this run, the raw picture is copied.");
+                    if (s.pack_on != pk_enc) mgpu::diag::warn("[MGPU][PK1] the unpacking half is not up - PackColor OFF for this run, the raw picture is copied.");
+                    if (s.lanes_on != lanes_enc) mgpu::diag::warn("[MGPU][PK5] the unpacking half is not up - PackLanes OFF for this run, depth and vectors are copied as they are.");
                     mgpu::stage::release();
-                    (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING);
+                    (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, s.pack_on ? &pk : nullptr, s.lanes_on ? &lg : nullptr);
+                    if (s.pack_on && !mgpu::pack::enc_active()) { mgpu::pack::dec_release(); s.pack_on = false; }
+                    if (s.lanes_on && !mgpu::lanes::enc_active()) { mgpu::lanes::dec_release(); s.lanes_on = false; }
                 }
             }
-            else if (SUCCEEDED(h) && pk_try)
+            if (SUCCEEDED(h) && lanes_try && !s.lanes_on)
+                mgpu::diag::warn("[MGPU][PK5] PackLanes=1 but depth and vectors are not packed this run (it needs StageCopy=1).");
+            if (SUCCEEDED(h) && pk_try && !pk_enc)
                 mgpu::diag::warn("[MGPU][PK1] PackColor=1 but the picture is not packed this run (it needs StageCopy=1 and a 32-bit back buffer).");
             if (SUCCEEDED(h))
             {   // PK4 (LaneDump=N): samples of the depth and vector lanes for working on their packing
@@ -22104,7 +22140,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 ld.pitch = s.depth_fp.Footprint.RowPitch; ld.fmt = s.depth_fp.Footprint.Format;
                 lv.off = s.mvec_off;  lv.w = s.mvec_bytes2 != 0 ? s.mvec_fp2.Footprint.Width : 0u; lv.h = s.mvec_fp2.Footprint.Height;
                 lv.pitch = s.mvec_fp2.Footprint.RowPitch; lv.fmt = s.mvec_fp2.Footprint.Format;
-                mgpu::lanedump::arm(ndev, (unsigned)ini_read_sr_int("LaneDump", 0, 0, 16), ld, lv);
+                const unsigned dump = (unsigned)ini_read_sr_int("LaneDump", 0, 0, 16);
+                if (dump != 0u && s.lanes_on) mgpu::diag::info("[MGPU][PK4] LaneDump: off, the lanes cross packed (PackLanes=1) - samples need raw ones.");
+                mgpu::lanedump::arm(ndev, s.lanes_on ? 0u : dump, ld, lv);
             }
         }
         else if (ndev == nullptr) h = E_FAIL;
@@ -23313,6 +23351,7 @@ static inline void r338_mvec_source(stream_state &s, unsigned slot, unsigned lon
                                     unsigned &src_slot, unsigned long long &src_f)
 {
     src_slot = slot; src_f = f;
+    if (s.lanes_on) return;   // PK5: depth and vectors of a frame are packed together, so they are taken together
     const unsigned k = s.latch_k;
     if (k == 0u || f <= (unsigned long long)k) return;
     const unsigned long long lf = f - k;
@@ -23334,6 +23373,20 @@ static void pk_probe_copy(stream_state &s, ID3D12Resource *rb, UINT64 slot_off, 
     to.PlacedFootprint = s.fp; to.PlacedFootprint.Offset = 0;
     s.nl->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
     barrier(s.nl, s.tex_in[ii], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
+// PK5. The same for the depth and vector probes: the raw region, or the unpacked texture in the raw layout. The texture is in
+// NON_PIXEL_SHADER_RESOURCE at all callers.
+static void lane_probe_copy(stream_state &s, ID3D12Resource *rb, ID3D12Resource *tex, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT &fp, UINT64 off, UINT64 bytes)
+{
+    if (!s.lanes_on) { s.nl->CopyBufferRegion(rb, 0, s.nxfer, off, bytes); return; }
+    barrier(s.nl, tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+    from.pResource = tex; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; from.SubresourceIndex = 0;
+    to.pResource = rb; to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint = fp; to.PlacedFootprint.Offset = 0;
+    s.nl->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    barrier(s.nl, tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 }
 
 static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)   // R343 (FIX6): the half is the caller's; key absent it is f & 1
@@ -23395,7 +23448,7 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
         ddu.pResource = s.tex_depth[ii];
         ddu.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         ddu.SubresourceIndex = 0;
-        s.cql[ii]->CopyTextureRegion(&ddu, 0, 0, 0, &dsu, nullptr);
+        if (!s.lanes_on) s.cql[ii]->CopyTextureRegion(&ddu, 0, 0, 0, &dsu, nullptr);   // PK5: below, with the vectors
         ++s.depth_unpacks;
     }
 
@@ -23418,9 +23471,10 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
         mdu.pResource = s.tex_mvec_r[ii];
         mdu.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         mdu.SubresourceIndex = 0;
-        s.cql[ii]->CopyTextureRegion(&mdu, 0, 0, 0, &msu, nullptr);
+        if (!s.lanes_on) s.cql[ii]->CopyTextureRegion(&mdu, 0, 0, 0, &msu, nullptr);
         ++s.mvec_unpacks;
     }
+    if (s.lanes_on && (r331_depth_copied || r331_mvec_copied)) mgpu::lanes::dec_copy(s.cql[ii], ii, s.nxfer, slot_off, false);   // PK5: the packed bytes; unpacked on the direct queue
 
     if (s.seal_valid_on != 0u) { s.cq_depth_ok[ii] = r331_depth_copied ? 1u : 0u; s.cq_mvec_ok[ii] = r331_mvec_copied ? 1u : 0u; }   // R331 (OPT4)
     if (s.cq_ts_ok)
@@ -25721,6 +25775,18 @@ void stream_poll()
                      s.depth_bytes != 0 && r331_depth_bound(s, slot, f, use_cq, ii));   // R331
                 if (s.seal_valid_on != 0u) s.r331_bind_depth[ii] = depth_here ? 1u : 0u;   // R331a: what seal_consume compares
                 if (re_b < 8u && !depth_here && s.depth_mode != 0 && s.tex_depth[ii] != nullptr && s.depth_bytes != 0) ++s.re_nodepth[re_b];   // R344
+                // PK5: both textures are written here, before the probes that read them, and left where the two barriers below
+                // would leave them. lane_mv is mvec_here of the block below, asked early.
+                bool lane_mv = false;
+                if (s.lanes_on)
+                {
+                    lane_mv = s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && r331_mvec_bound(s, slot, f, use_cq, ii);
+                    if (depth_here || lane_mv)
+                    {
+                        if (!use_cq) { mgpu::lanes::dec_copy(s.nl, ii, s.nxfer, slot_off, true); s.depth_unpacks += depth_here ? 1u : 0u; s.mvec_unpacks += lane_mv ? 1u : 0u; }
+                        mgpu::lanes::dec_record(s.nl, ii, depth_here ? s.tex_depth[ii] : nullptr, lane_mv ? s.tex_mvec_r[ii] : nullptr, f, (unsigned long long)s.ts_freq);
+                    }
+                }
                 // R244. Read last frame's probe (its fence wait has passed), then
                 // record this frame's if it is one of the three.
                 if (s.dp_pending && s.dp_rb != nullptr)
@@ -26251,10 +26317,10 @@ void stream_poll()
                     }
                     else if (s.cp_stage == 1u)
                     {
-                        if (mvec_fresh)
+                        if (mvec_fresh && (!s.lanes_on || lane_mv))   // PK5: the unpacked vectors, so they have to be there
                         {
                             pk_probe_copy(s, s.cp_rb[1], slot_off, ii);   // PK1: the raw region, or the unpacked picture in the same layout
-                            s.nl->CopyBufferRegion(s.vp_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
+                            lane_probe_copy(s, s.vp_rb, s.tex_mvec_r[ii], s.mvec_fp2, slot_off + s.mvec_off, s.mvec_bytes2);   // PK5
                             s.cp_stage = 2u;
                         }
                         else s.cp_stage = 0u;   // no vectors on the second frame: try at the next 150
@@ -26471,13 +26537,13 @@ void stream_poll()
                         }
                     }
                 }
-                if (mvec_fresh && s.vp_n < 3u && !s.vp_pending && s.mvec_bytes2 != 0 && (f == 300ull || f == 900ull || f == 1800ull) &&
+                if (mvec_fresh && (!s.lanes_on || lane_mv) && s.vp_n < 3u && !s.vp_pending && s.mvec_bytes2 != 0 && (f == 300ull || f == 900ull || f == 1800ull) &&
                     (!s.r311c_thread || r309::r311c::idle()))   // R311c: vp_rb is being read by the probe thread while a job scores
                 {
                     if (s.vp_rb == nullptr && s.ndev_b != nullptr) (void)make_buf(s.ndev_b, s.mvec_bytes2, D3D12_HEAP_TYPE_READBACK, &s.vp_rb);
                     if (s.vp_rb != nullptr)
                     {
-                        s.nl->CopyBufferRegion(s.vp_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
+                        lane_probe_copy(s, s.vp_rb, s.tex_mvec_r[ii], s.mvec_fp2, slot_off + s.mvec_off, s.mvec_bytes2);   // PK5
                         s.vp_pending = true;
                     }
                 }
@@ -26493,12 +26559,12 @@ void stream_poll()
                         if (s.dp_rb == nullptr && s.ndev_b != nullptr) (void)make_buf(s.ndev_b, s.depth_bytes, D3D12_HEAP_TYPE_READBACK, &s.dp_rb);
                         if (s.dp_rb != nullptr)
                         {
-                            s.nl->CopyBufferRegion(s.dp_rb, 0, s.nxfer, slot_off + s.depth_off, s.depth_bytes);
+                            lane_probe_copy(s, s.dp_rb, s.tex_depth[ii], s.depth_fp, slot_off + s.depth_off, s.depth_bytes);   // PK5
                             s.dp_pending = true;
                         }
                     }
                 }
-                if (depth_here)
+                if (depth_here && !s.lanes_on)   // PK5: unpacked above
                 {
                     if (!use_cq)
                     {
@@ -26530,12 +26596,12 @@ void stream_poll()
                 unsigned r338_slot = slot; unsigned long long r338_f = f;
                 if (use_cq) { r338_slot = s.r338_slot_ii[ii]; r338_f = s.r338_f_ii[ii]; }   // R338a: what the copy queue decided for this frame
                 else { r338_mvec_source(s, slot, f, r338_slot, r338_f); s.r338_slot_ii[ii] = r338_slot; s.r338_f_ii[ii] = r338_f; }
-                const bool mvec_here =
+                const bool mvec_here = s.lanes_on ? lane_mv :   // PK5: the answer the unpacker was given
                     (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                      s.mvec_bytes2 != 0 && r331_mvec_bound(s, r338_slot, r338_f, use_cq, ii));   // R331; R338 source
                 if (s.seal_valid_on != 0u) s.r331_bind_mvec[ii] = mvec_here ? 1u : 0u;   // R331a
                 if (re_b < 8u && !mvec_here && s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0) ++s.re_nomvec[re_b];   // R344
-                if (mvec_here)
+                if (mvec_here && !s.lanes_on)   // PK5: unpacked above
                 {
                     if (!use_cq)
                     {

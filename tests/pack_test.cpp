@@ -2,7 +2,7 @@
 // the staging copy queue, copied by the neural card's copy queue, unpacked by its direct queue - with the debug layer on
 // when the machine has it. Exit code 0 only when every picture comes back close enough and D3D12 has nothing to say.
 //
-//   cl /std:c++17 /EHsc tests\pack_test.cpp src\pack.cpp src\gpu0_stage.cpp /link d3d12.lib dxgi.lib
+//   cl /std:c++17 /EHsc tests\pack_test.cpp src\pack.cpp src\lanes.cpp src\gpu0_stage.cpp /link d3d12.lib dxgi.lib
 //   pack_test.exe            (writes mgpu.ini beside itself)
 
 #include <windows.h>

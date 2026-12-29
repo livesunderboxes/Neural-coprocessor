@@ -311,13 +311,14 @@ bool enc_arm(ID3D12Device *gdev, const geom &g, ID3D12Resource *stage, unsigned 
 
 bool enc_active() { return e.up.load(std::memory_order_relaxed); }
 
-void enc_record_copy(ID3D12GraphicsCommandList *cl, unsigned k, ID3D12Resource *gxfer, ID3D12Resource *stage)
+void enc_record_copy(ID3D12GraphicsCommandList *cl, unsigned k, ID3D12Resource *gxfer, ID3D12Resource *stage, unsigned long long end)
 {
+    if (end == 0ull) end = e.slot_bytes;
     const UINT64 off = (UINT64)k * e.slot_bytes;
     if (e.g.color_off != 0ull) cl->CopyBufferRegion(gxfer, off, stage, off, e.g.color_off);
     cl->CopyBufferRegion(gxfer, off + e.g.color_off, e.out, (UINT64)k * e.stride, e.bytes);
-    if (e.g.tail_off < e.slot_bytes)
-        cl->CopyBufferRegion(gxfer, off + e.g.tail_off, stage, off + e.g.tail_off, e.slot_bytes - e.g.tail_off);
+    if (e.g.tail_off < end)
+        cl->CopyBufferRegion(gxfer, off + e.g.tail_off, stage, off + e.g.tail_off, end - e.g.tail_off);
 }
 
 ID3D12Fence *enc_run(ID3D12Fence *after, unsigned long long from, unsigned long long to)

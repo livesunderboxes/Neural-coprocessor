@@ -62,6 +62,7 @@ add_library(mgpu_bridge SHARED
     src/gpu0_stage.cpp
     src/lane_dump.cpp             # PK4: LaneDump=N - samples of the depth and vector lanes, a development aid (off by default)
     src/auto_cap.cpp              # PK3: FrameCapAuto=1 - the game starts a frame when the neural card is nearly ready for it (off by default)
+    src/lanes.cpp                 # PK5: depth and vectors packed 4:1 across the bus (PackLanes; off by default)
     src/pack.cpp                  # PK1: the picture packed 4:1 across the bus (PackColor; off by default)
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp

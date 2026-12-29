@@ -44,8 +44,9 @@ unsigned long long packed_bytes(unsigned w, unsigned h);
 // ---- the game's card ----
 bool enc_arm(ID3D12Device *gdev, const geom &g, ID3D12Resource *stage, unsigned long long slot_bytes, unsigned ring);
 bool enc_active();
-// Records the moves of slot k: seal, packed picture, everything after the raw picture. Copy or direct list.
-void enc_record_copy(ID3D12GraphicsCommandList *cl, unsigned k, ID3D12Resource *gxfer, ID3D12Resource *stage);
+// Records the moves of slot k: seal, packed picture, everything after the raw picture - up to `end` when something else moves
+// the rest (PK5), 0 = the slot's end. Copy or direct list.
+void enc_record_copy(ID3D12GraphicsCommandList *cl, unsigned k, ID3D12Resource *gxfer, ID3D12Resource *stage, unsigned long long end = 0ull);
 // Packs slots of frames from..to once `after` reaches `to`. Returns the fence the copy queue has to wait for (at
 // value `to`), or nullptr when nothing could be submitted.
 ID3D12Fence *enc_run(ID3D12Fence *after, unsigned long long from, unsigned long long to);

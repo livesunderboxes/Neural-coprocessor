@@ -51,6 +51,7 @@
 #include <d3d12.h>
 
 #include "pack.hpp"   // PK1
+#include "lanes.hpp"  // PK5
 
 namespace mgpu::stage
 {
@@ -58,7 +59,8 @@ namespace mgpu::stage
 // True when StageCopy is UP; false when off or when it failed to come up (then off).
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
          unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring,
-         const mgpu::pack::geom *pack = nullptr);   // PK1: the colour region, when it is to be packed (nullptr: raw)
+         const mgpu::pack::geom *pack = nullptr,     // PK1: the colour region, when it is to be packed (nullptr: raw)
+         const mgpu::lanes::geom *lanes = nullptr);  // PK5: depth and vectors, the same
 
 // One relaxed load.
 bool active();
