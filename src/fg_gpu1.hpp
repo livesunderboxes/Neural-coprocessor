@@ -70,6 +70,9 @@ bool arm(const arm_info &i);
 // One relaxed load.
 bool on();
 
+// PK8: true when record() only reads the finished neural frame, so that it may go into a list of its own behind the evaluate's.
+// FrameGen=5 and FGAhead put work of their own in front of it.
+bool after_neural();
 // Bridge thread, in the consume list, after nr_final is final (UNORDERED_ACCESS) and
 // before the mvec/depth textures go back to their resting state. `mvec` / `depth`
 // are the frame's bound textures in NON_PIXEL_SHADER_RESOURCE or nullptr when not

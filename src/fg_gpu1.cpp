@@ -14,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include "cpu_place.hpp"   // PK8
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // present_frame, present_override, present_fence_addref, present_last_fence_value
 #include "mgpu_ini_parser.hpp"
@@ -892,6 +893,7 @@ bool r399_ahead_job(const job_t &job, UINT64 &fv)
 
 void thread_main()
 {
+    mgpu::cpu::here("the presenting thread");   // PK8
     for (;;)
     {
         job_t job;
@@ -1169,6 +1171,8 @@ static void r399_seat(ID3D12GraphicsCommandList *cl, set_t &st, ID3D12Resource *
     }
     st.seated = true; st.ah_plan = n; ++g_ah_seats;
 }
+
+bool after_neural() { return on() && g_gen != 5 && g_ahead.load(std::memory_order_relaxed) == 0; }   // PK8
 
 void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resource *mvec, ID3D12Resource *depth,
             float mv_el, unsigned long long f)

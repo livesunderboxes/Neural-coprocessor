@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 
+#include "cpu_place.hpp"
 #include "diag.hpp"
 #include "t119_keys.hpp"
 
@@ -44,6 +45,7 @@ double now_ms()
 // The time each frame arrives, whatever the bridge thread is busy with.
 void watch(ID3D12Fence *fence)
 {
+    mgpu::cpu::here("the arrival watch");   // PK8
     HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (ev == nullptr) return;
     unsigned long long next = (unsigned long long)fence->GetCompletedValue() + 1ull;

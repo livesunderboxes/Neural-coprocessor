@@ -60,6 +60,7 @@ add_library(mgpu_bridge SHARED
     # unless ResidualPass=1|2 is in mgpu.ini: no texture, no kernel, no extra pass.
     src/residual.cpp
     src/gpu0_stage.cpp
+    src/cpu_place.cpp             # PK8: CpuFirst - our waiting threads on the fast cores (off by default); one read-only line either way
     src/lane_dump.cpp             # PK4: LaneDump=N - samples of the depth and vector lanes, a development aid (off by default)
     src/auto_cap.cpp              # PK3: FrameCapAuto=1 - the game starts a frame when the neural card is nearly ready for it (off by default)
     src/lanes.cpp                 # PK5: depth and vectors packed 4:1 across the bus (PackLanes; off by default)

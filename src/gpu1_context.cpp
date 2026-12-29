@@ -61,6 +61,7 @@
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
+#include "cpu_place.hpp"   // PK8
 #include "lane_dump.hpp"   // PK4
 #include "auto_cap.hpp"    // PK3
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
@@ -9535,6 +9536,7 @@ namespace
         UINT64 payload_bytes = 0, slot_bytes = 0;
         bool pk_check_off = false;         // PK3: MVecCheck=0, read at the arm
         bool pack_on = false;              // PK1: the colour region holds a packed picture (both halves are up)
+        bool send_first = false;           // PK8 (SubmitEarly=1): the evaluate is submitted before frame generation is recorded
         bool lanes_on = false;             // PK5: the depth region holds depth and vectors packed together (both halves are up)
         UINT width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -21907,6 +21909,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
         }
         s.pk_check_off = ini_read_sr_int("MVecCheck", 1, 0, 1) == 0;   // PK3
+        s.send_first = ini_read_sr_int("SubmitEarly", 0, 0, 1) == 1;   // PK8
+        if (s.send_first) mgpu::diag::info("[MGPU][PK8] SubmitEarly=1: the evaluate goes to the neural card as soon as it is recorded; frame generation is recorded while it runs.");
         if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr, lanes_try ? &lg : nullptr, s.mvec2_off);
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
         mgpu::autocap::arm();   // PK3 (FrameCapAuto=1)
@@ -25715,6 +25719,10 @@ void stream_poll()
             ++s.re_hist[re_b];
         }
 
+        bool pk8_sent = false;                 // PK8: the evaluate has been submitted on its own
+        LARGE_INTEGER pk8_t0{}, pk8_t1{};
+        QueryPerformanceCounter(&pk8_t0);
+        mgpu::cpu::here("the bridge thread");  // PK8
         HRESULT h = s.na->Reset();
         if (SUCCEEDED(h)) h = s.nl->Reset(s.na, nullptr);
         if (SUCCEEDED(h))
@@ -28239,6 +28247,23 @@ void stream_poll()
                     mgpu::fg::ahead_take(s.nq, mvec_here ? s.tex_mvec_r[ii] : nullptr,
                                          depth_here ? s.tex_depth[ii] : nullptr, s.tex_in[ii], mv_el_frame, f,
                                          (use_cq && s.cqf != nullptr) ? s.cqf : nullptr, (unsigned long long)f);
+                    // PK8 (SubmitEarly=1). Everything the evaluate needs is recorded, and what follows is half the recording time again:
+                    // the neural card starts now instead of waiting for it. The same queue, so what follows still runs behind it; the
+                    // allocator is only reset once the fence after the SECOND submission has passed. States set by a barrier stay;
+                    // what decays between submissions (buffers) is not used across this point, and record() sets its own heaps.
+                    if (s.send_first && mgpu::fg::after_neural())
+                    {
+                        if (SUCCEEDED(s.nl->Close()))
+                        {
+                            if (use_cq && s.cqf != nullptr) (void)s.nq->Wait(s.cqf, (UINT64)f);
+                            ID3D12CommandList *const first[1] = { s.nl };
+                            s.nq->ExecuteCommandLists(1, first);
+                            pk8_sent = true;
+                            QueryPerformanceCounter(&pk8_t1);
+                            mgpu::autocap::began(f, use_cq ? s.ll_copy_ms : 0.0);   // PK3: this is when the card has it
+                            if (FAILED(s.nl->Reset(s.na, nullptr))) mgpu::diag::error("[MGPU][PK8] the list could not be opened again behind the evaluate.");   // the Close below fails and the frame is dropped as any other failure is
+                        }
+                    }
                     const long long r388_f0 = mgpu::fginstr::lock_t0();   // R388: frame generation's share of this hold
                     mgpu::fg::record(s.nl, s.nr_final,
                                      mvec_here ? s.tex_mvec_r[ii] : nullptr,
@@ -28367,7 +28392,7 @@ void stream_poll()
             // barrier that a copy queue is not allowed to record happens on
             // this side of it.
             if (mgpu::t119::perf_active()) mgpu::perf::job_recorded();   // R300e1
-            if (use_cq && s.cqf != nullptr) (void)s.nq->Wait(s.cqf, (UINT64)f);
+            if (use_cq && s.cqf != nullptr && !pk8_sent) (void)s.nq->Wait(s.cqf, (UINT64)f);   // PK8: the first half waited
             ID3D12CommandList *const ls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, ls);
             ++s.nf_value;
@@ -28376,7 +28401,14 @@ void stream_poll()
             if (SUCCEEDED(h))
             {
                 s.nf->SetEventOnCompletion(s.nf_value, s.nev);
-                if (run_nr) mgpu::autocap::began(f, use_cq ? s.ll_copy_ms : 0.0);   // PK3
+                if (run_nr && !pk8_sent) mgpu::autocap::began(f, use_cq ? s.ll_copy_ms : 0.0);   // PK3
+                if (run_nr && s.freq.QuadPart > 0)
+                {   // PK8: read-only
+                    LARGE_INTEGER t2{};
+                    QueryPerformanceCounter(&t2);
+                    const double k = 1000.0 / (double)s.freq.QuadPart;
+                    mgpu::cpu::recorded((double)((pk8_sent ? pk8_t1.QuadPart : t2.QuadPart) - pk8_t0.QuadPart) * k, (double)(t2.QuadPart - pk8_t0.QuadPart) * k);
+                }
                 // DEFECT E. THE ONLY BLOCKING CALL IN THIS FUNCTION, AND IT
                 // RUNS WITH THE MUTEX RELEASED. What the game thread does while
                 // we are here is exactly what it should be free to do: record

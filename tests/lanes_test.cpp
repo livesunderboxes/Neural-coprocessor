@@ -95,13 +95,15 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_pict
             OK(ca->Reset()); OK(cl->Reset(ca, nullptr)); if (!same_list) mgpu::lanes::dec_copy(cl, jj, shared, o, false); OK(cl->Close()); OK(cq->Wait(gf, ff)); l = cl; cq->ExecuteCommandLists(1, &l); OK(cq->Signal(cf, v));
             OK(na->Reset()); OK(nl->Reset(na, nullptr)); if (same_list) mgpu::lanes::dec_copy(nl, jj, shared, o, true);
             mgpu::lanes::dec_record(nl, jj, want[0] ? tex[jj][0] : nullptr, want[1] ? tex[jj][1] : nullptr, f == frames ? 1200 : ff, freq);
+            const bool split = f % 3 == 0;   // PK8 (SubmitEarly): what is recorded so far goes first, the same list and allocator carry on
+            if (split) { OK(nl->Close()); OK(nq->Wait(cf, v)); l = nl; nq->ExecuteCommandLists(1, &l); OK(nl->Reset(na, nullptr)); }
             for (unsigned t = 0; t < 2; ++t)
             {
                 D3D12_RESOURCE_BARRIER b{}; b.Transition.pResource = tex[jj][t]; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; b.Transition.StateBefore = want[t] ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE; nl->ResourceBarrier(1, &b);
                 D3D12_TEXTURE_COPY_LOCATION a{}, c{}; a.pResource = tex[jj][t]; a.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; c.pResource = rb; c.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; c.PlacedFootprint = fp; c.PlacedFootprint.Footprint.Format = fm[t]; c.PlacedFootprint.Offset = up512(raw) * t; nl->CopyTextureRegion(&c, 0, 0, 0, &a, nullptr);
                 b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON; nl->ResourceBarrier(1, &b);
             }
-            nl->CopyBufferRegion(whole, 0, shared, o, slot); OK(nl->Close()); OK(nq->Wait(cf, v)); l = nl; nq->ExecuteCommandLists(1, &l); OK(nq->Signal(nf, v)); wait(nf, v);
+            nl->CopyBufferRegion(whole, 0, shared, o, slot); OK(nl->Close()); if (!split) OK(nq->Wait(cf, v)); l = nl; nq->ExecuteCommandLists(1, &l); OK(nq->Signal(nf, v)); wait(nf, v);
             unsigned char *p = nullptr, *q = nullptr; OK(rb->Map(0, nullptr, (void **)&p)); OK(whole->Map(0, nullptr, (void **)&q));
             CHECK(q[0] == (unsigned char)ff && q[HEAD - 1] == (unsigned char)ff); if (!with_picture) CHECK(q[HEAD] == 90 && q[HEAD + pic - 1] == 90);   // the seal and the picture are where they were
             if (judge)
