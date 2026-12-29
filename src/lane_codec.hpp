@@ -35,7 +35,7 @@ cbuffer C : register(b0) { uint W, H, DPitch, MPitch, Room, Flags, Tiles, TilesX
 #define DATA (4 + Tiles * 17)
 static const float SXX = 336.0;   // the sum of x * x over a block, x = -3.5 .. 3.5
 float2 at(uint i) { return float2((float)(i & 7) - 3.5, (float)(i >> 3) - 3.5); }
-int order(float d) { uint r = asuint(d); return r >= 0x40000000 || r <= LO ? 0 : (int)(r - LO); }      // negative, huge and NaN: 0
+int order(float d) { uint r = asuint(d); return r >= 0x73800000 || r <= LO ? 0 : (int)(r - LO); }      // below 2^30 for all it takes, up to 2e31; negative, infinite and NaN: 0
 float value(int v) { return v <= 0 ? 0.0 : asfloat((uint)v + LO); }
 int depthShift(uint l) { return l < 15 ? (int)l + 7 : 31; }
 float motionStep(uint l) { return l < 15 ? exp2((float)l - 10.0) : 1048576.0; }

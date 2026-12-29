@@ -44,7 +44,7 @@ static void wait(ID3D12Fence *f, UINT64 v) { if (f->GetCompletedValue() < v) { H
 static unsigned half_of(float v) { unsigned u; memcpy(&u, &v, 4); const int e = (int)((u >> 23) & 255) - 112; if (e <= 0) return (u >> 16) & 0x8000; return ((u >> 16) & 0x8000) | (unsigned)(e > 30 ? 30 : e) << 10 | ((u >> 13) & 1023); }
 static float of_half(unsigned h) { const float s = h & 0x8000 ? -1.f : 1.f; const int e = (h >> 10) & 31; const float m = (float)(h & 1023); return e == 0 ? s * ldexpf(m, -24) : e == 31 ? s * INFINITY : s * ldexpf(1024.f + m, e - 25); }
 
-enum kind { STREET, AWAY, BROKEN, NOISE };   // reversed depth | depth growing with distance | NaN and infinity here and there | nothing to predict
+enum kind { STREET, AWAY, BROKEN, NOISE, METERS };   // reversed depth | depth growing with distance | NaN and infinity here and there | nothing to predict | a title that hands over plain distance
 // a floor going to the horizon, a sky, posts and leaves in front, a camera that turns and walks: what the neural stage is really handed
 static void scene(std::vector<unsigned> &depth, std::vector<unsigned> &mvec, unsigned w, unsigned h, kind k, unsigned f)
 {
@@ -57,7 +57,7 @@ static void scene(std::vector<unsigned> &depth, std::vector<unsigned> &mvec, uns
         if ((x / 200) % 3 == 1 && y < h / 2 && rand() % 3 == 0) inv = .1f + .01f * (rand() % 8);                            // leaves
         const float cx = (float)x - w * .5f, cy = (float)y - h * .5f; float u = turn + inv * (30.f + .05f * cx) + .002f * cx, v = 3.f + inv * .05f * cy;
         if (x > w / 2 && x < w / 2 + 160 && y > h / 3 && y < h * 4 / 5) { inv = .4f + .0003f * (x % 160) + .0001f * y; u = -8.f + .03f * (y % 97); v = 2.f * sinf(y * .02f); }   // someone walking
-        float z = inv * .1f; if (k == NOISE) { z = rand() / (float)RAND_MAX; u = rand() % 200 - 100.f; v = rand() % 200 - 100.f; } if (k == AWAY) z = 1.f - z;
+        float z = inv * .1f; if (k == NOISE) { z = rand() / (float)RAND_MAX; u = rand() % 200 - 100.f; v = rand() % 200 - 100.f; } if (k == AWAY) z = 1.f - z; if (k == METERS) z = inv > 2e-4f ? 1.f / inv : 5000.f;
         unsigned dz; memcpy(&dz, &z, 4); unsigned m = half_of(u) | half_of(v) << 16; if (k == BROKEN && rand() % 40 == 0) { dz = rand() % 2 ? 0x7FC00000u : 0xBF800000u; m = rand() % 2 ? 0x7E007C00u : 0xFC00FFFFu; }
         depth[(size_t)y * w + x] = dz; mvec[(size_t)y * w + x] = m;
     }
@@ -65,7 +65,7 @@ static void scene(std::vector<unsigned> &depth, std::vector<unsigned> &mvec, uns
 
 static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_picture, unsigned frames)
 {
-    const unsigned RING = 6; const UINT64 HEAD = 512; const char *const names[] = { "street", "depth grows", "broken values", "noise" };
+    const unsigned RING = 6; const UINT64 HEAD = 512; const char *const names[] = { "street", "depth grows", "broken values", "noise", "distance in meters" };
     ID3D12CommandQueue *gq = nullptr, *cq = nullptr, *nq = nullptr; D3D12_COMMAND_QUEUE_DESC qd{}; OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&gq))); OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&nq))); qd.Type = D3D12_COMMAND_LIST_TYPE_COPY; OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq)));
     D3D12_RESOURCE_DESC td{}; td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width = w; td.Height = h; td.DepthOrArraySize = 1; td.MipLevels = 1; td.SampleDesc.Count = 1; td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const DXGI_FORMAT fm[2] = { DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT }; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{}; UINT64 raw = 0; td.Format = fm[0]; d->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &raw); const unsigned pitch = fp.Footprint.RowPitch;
@@ -110,9 +110,9 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_pict
             for (unsigned t = 0; t < 2; ++t) { if (!want[t]) CHECK(!seen[jj][t] || keep[jj][t] == now[t]); else { keep[jj][t] = now[t]; seen[jj][t] = true; } }   // one that did not come is not touched
             for (size_t i = 0; i < now[0].size(); ++i)
             {
-                float z, r; memcpy(&z, &A[i], 4); memcpy(&r, &now[0][i], 4); const unsigned m = B[i], n = now[1][i]; const bool ok_z = z >= 0 && z <= 1, ok_m = (m & 0x7C00) != 0x7C00 && (m & 0x7C000000) != 0x7C000000;
-                if (want[0]) { if (!(r >= 0 && r <= 1.01f)) ++odd; else if (ok_z) { const double a = kd == AWAY ? 1. - z : z, b = kd == AWAY ? 1. - r : r; if (a > 1e-6) worst_d = std::max(worst_d, (fabs(a - b) - (kd == AWAY ? 1.3e-7 : 0)) / a); else if (b > 2e-6) ++odd; } }
-                if (want[1]) { if ((n & 0x7C00) == 0x7C00 || (n & 0x7C000000) == 0x7C000000) ++odd; else if (ok_m) { const double q2 = std::max(fabsf(of_half(m & 65535) - of_half(n & 65535)), fabsf(of_half(m >> 16) - of_half(n >> 16))); worst_m = std::max(worst_m, q2); if (q2 > step * .51 + 1e-6) ++over; } }
+                float z, r; memcpy(&z, &A[i], 4); memcpy(&r, &now[0][i], 4); const unsigned m = B[i], n = now[1][i]; const double most = kd == METERS ? 5000. : 1.; const bool ok_z = z >= 0 && z <= most, ok_m = (m & 0x7C00) != 0x7C00 && (m & 0x7C000000) != 0x7C000000;
+                if (want[0]) { if (!(r >= 0 && r <= most * (1 + step / 64.))) ++odd; else if (ok_z) { const double a = kd == AWAY ? 1. - z : z, b = kd == AWAY ? 1. - r : r; if (a > 1e-6) worst_d = std::max(worst_d, (fabs(a - b) - (kd == AWAY ? 1.3e-7 : 0)) / a); else if (b > 2e-6) ++odd; } }
+                if (want[1]) { if ((n & 0x7C00) == 0x7C00 || (n & 0x7C000000) == 0x7C000000) ++odd; else if (ok_m) { const double q2 = std::max(fabsf(of_half(m & 65535) - of_half(n & 65535)), fabsf(of_half(m >> 16) - of_half(n >> 16))); worst_m = std::max(worst_m, q2); if (q2 > step * 1.01) ++over;   /* half a step, and as much again from the 16-bit float it goes into */ } }
             }
             CHECK(odd == 0); CHECK(worst_d <= step / 64. * 1.01); CHECK(over * 1000 <= now[1].size()); CHECK(worst_m <= step * 16);   // a block that ran out of room may take a coarser step
             if (kd != NOISE) CHECK(worst_m < .3);
@@ -133,7 +133,7 @@ int main()
     IDXGIFactory4 *fac = nullptr; IDXGIAdapter *warp = nullptr; ID3D12Device *d = nullptr; if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) || FAILED(fac->EnumWarpAdapter(IID_PPV_ARGS(&warp))) || FAILED(D3D12CreateDevice(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)))) { printf("no software device\n"); return 2; }
     ID3D12InfoQueue *iq = nullptr; if (layer) d->QueryInterface(IID_PPV_ARGS(&iq));
     ini("StageCopy=1\r\nPackColor=1\r\nPackLanes=1\r\n");
-    CHECK(run(d, 1280, 536, STREET, true, 23)); CHECK(run(d, 1000, 563, STREET, false, 9)); CHECK(run(d, 1280, 536, AWAY, true, 9)); CHECK(run(d, 640, 360, BROKEN, false, 9)); CHECK(run(d, 640, 360, NOISE, true, 9)); CHECK(run(d, 3408, 1440, STREET, true, 4));
+    CHECK(run(d, 1280, 536, STREET, true, 23)); CHECK(run(d, 1000, 563, STREET, false, 9)); CHECK(run(d, 1280, 536, AWAY, true, 9)); CHECK(run(d, 640, 360, BROKEN, false, 9)); CHECK(run(d, 640, 360, NOISE, true, 9)); CHECK(run(d, 640, 360, METERS, false, 9)); CHECK(run(d, 3408, 1440, STREET, true, 4));
     { mgpu::lanes::geom g; g.w = 1280; g.h = 536; g.depth_pitch = g.mvec_pitch = 5120; g.depth_fmt = DXGI_FORMAT_R32_FLOAT; g.mvec_fmt = DXGI_FORMAT_R16G16_FLOAT; g.depth_off = 512; g.mvec_off = 512 + 5120 * 536; g.end = g.mvec_off + 5120 * 536; CHECK(mgpu::lanes::fits(g)); auto b = g; b.depth_fmt = DXGI_FORMAT_R16_UNORM; CHECK(!mgpu::lanes::fits(b)); b = g; b.mvec_off = 1024; CHECK(!mgpu::lanes::fits(b)); b = g; b.w = 0; CHECK(!mgpu::lanes::fits(b)); }
     ini("StageCopy=1\r\nPackColor=1\r\nPackLanes=0\r\n"); CHECK(!mgpu::lanes::wanted()); ini("StageCopy=1\r\n"); CHECK(!mgpu::lanes::wanted());
     if (iq != nullptr)
