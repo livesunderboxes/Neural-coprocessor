@@ -18,6 +18,7 @@
 #include "gpu1_context.hpp"   // present_frame, present_override, present_fence_addref, present_last_fence_value
 #include "mgpu_ini_parser.hpp"
 #include "../ext/ngx/nvsdk_ngx.h"
+#include "chain_colour_space.hpp"   // PK3: game_is_pq
 #include "fg_pace.hpp"    // R372: pacing rules beyond the 0.5.1 one (pure logic; tests/fg_pace_test.cpp)
 #include "fg_instr.hpp"   // R371: read-only instruments (FGInstr=1)
 #include "fg_forward.hpp" // R396: the forward warp as the generator (FrameGen=5)
@@ -84,6 +85,7 @@ bool g_live = false;                   // FGLive=1: FGPace / FGMulti re-read fro
 bool g_instr = false;                  // FGInstr=1: fg_instr.cpp
 mgpu::fgpace::scene_clock g_scene;     // bridge thread (handoff)
 mgpu::fgpace::clock_state g_clk;       // pacing thread
+bool g_hdr_follow = false;   // PK3: HdrFollow=1, read at the arm
 mgpu::fgpace::abs_state g_abs;         // pacing thread
 unsigned long long g_r372_alt_jobs = 0ull;   // bridge thread: pairs handed to a rule other than the 0.5.1 one
 // R378: the unit DLSSG.MvecScale turns the vectors into. 0 (absent) = the 0.5.1 expression, lane scale x elapsed / extent.
@@ -248,6 +250,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     g_far  = fkey("FGFar", 10000.0f, 1.0f, 1.0e7f);
     const char *inv = mgpu::config::find(buf.data(), got, "FGInvertMV"); g_invert = inv != nullptr && atoi(inv) == 1;
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");      g_pace = !(pc != nullptr && atoi(pc) == 0);
+    g_hdr_follow = fkey("HdrFollow", 0.0f, 0.0f, 1.0f) == 1.0f;   // PK3
     g_clk.share = (double)fkey("FGCushion", 100.0f, 0.0f, 100.0f) / 100.0;   // PK2: absent = 100, the landed rule. No pacing thread exists here
     {   // R371 / R372 / R373: absent = the 0.5.1 values (FGPace 1, FGMulti 2, no live re-read, no instruments)
         int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
@@ -605,7 +608,8 @@ NVSDK_NGX_Result evaluate(ID3D12GraphicsCommandList *cl, ID3D12Resource *real, I
     p->Set("DLSSG.CameraFar", g_far);
     p->Set("DLSSG.CameraFOV", vfov);
     p->Set("DLSSG.CameraAspectRatio", aspect);
-    p->Set("DLSSG.ColorBuffersHDR", (unsigned int)(g_i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 1u : 0u));
+    p->Set("DLSSG.ColorBuffersHDR", (unsigned int)((g_i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                                                    (g_hdr_follow && g_i.fmt == DXGI_FORMAT_R10G10B10A2_UNORM && mgpu::chain::game_is_pq())) ? 1u : 0u));   // PK3: HDR10 too
     p->Set("DLSSG.DepthInverted", (unsigned int)(g_i.depth_inverted ? 1u : 0u));
     p->Set("DLSSG.CameraMotionIncluded", 1u);
     p->Set("DLSSG.Reset", reset ? 1u : 0u);

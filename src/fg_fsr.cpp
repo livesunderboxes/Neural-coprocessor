@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fg_fsr.hpp"
+#include "chain_colour_space.hpp"   // PK3: game_is_pq
 #include "sl_camera.hpp"
 #include "diag.hpp"
 #include "mgpu_ini_parser.hpp"
@@ -224,6 +225,8 @@ void read_keys()
     if (u != nullptr) { const double d = strtod(u, nullptr); if (d > 0.0001 && d < 100000.0) g_units_m = (float)d; }
     const char *h = mgpu::config::find(buf.data(), got, "FGFsrHdr10");
     g_hdr10 = (h != nullptr && atoi(h) == 1) ? 1 : 0;
+    const char *hf = mgpu::config::find(buf.data(), got, "HdrFollow");   // PK3: from the game's own chain, at the arm
+    if (hf != nullptr && atoi(hf) == 1) g_hdr10 = mgpu::chain::game_is_pq() ? 1 : 0;
 }
 
 // The DLL: one the game already has in the process, else from the game's folder, else a copy under mgpu\.

@@ -110,6 +110,7 @@
 #include "gpu1_context.hpp"
 #include "nr16.hpp"       // R219-2: the panel reads the 16-bit keys with nr16's reader
 #include "residual.hpp"   // R319a: one relaxed load, to word the x2 line
+#include "auto_cap.hpp"   // PK3
 #include "chain_colour_space.hpp"   // R353: ChainColorSpace=auto follows the game chain's colour space
 #include "discovery.hpp"  // D1 (0.3.0 R&D): the discovery calibrator, off unless Discovery=1
 #include "live_panel.hpp"     // PanelOverPicture (N01950): own file, off unless PanelOverPicture=1
@@ -3579,6 +3580,11 @@ static void on_finish_present(reshade::api::command_queue *queue, reshade::api::
     // on_present it sits between the two: whenever the cap is what limits the game, the whole sleep is added to the age
     // of the frame it was meant to pace. Here it only holds back the start of the next one, which then reads its input later.
     if (swapchain != nullptr && mgpu::t119::frame_cap() != 0 && mgpu::t119::frame_cap_after()) mgpu_frame_cap_tick(swapchain);
+    // PK3 (FrameCapAuto=1): last, so that the moment it notes is the moment the game goes on. The game's D3D12 chain only.
+    if (queue != nullptr && swapchain != nullptr && mgpu::t119::frame_cap_auto() && queue->get_device() != nullptr &&
+        queue->get_device()->get_api() == reshade::api::device_api::d3d12 &&
+        reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) == g_r353_game_chain.load(std::memory_order_relaxed))
+        mgpu::autocap::hold();
 }
 
 static void on_present(reshade::api::command_queue *queue,

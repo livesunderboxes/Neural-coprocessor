@@ -14,6 +14,8 @@
 // original's.
 
 #include "residual.hpp"
+#include "residual_pq.hpp"          // PK3
+#include "chain_colour_space.hpp"   // PK3: game_is_pq
 
 #include <atomic>
 #include <cmath>
@@ -242,6 +244,9 @@ ID3D12Device         *g_dev   = nullptr;
 ID3D12RootSignature  *g_rs    = nullptr;
 ID3D12PipelineState  *g_down  = nullptr;
 ID3D12PipelineState  *g_res   = nullptr;
+ID3D12PipelineState  *g_down_pq = nullptr, *g_res_pq = nullptr;   // PK3 (HdrFollow=1): both or neither
+bool g_pq_key = false, g_pq_frame = false;                        // PK3: the key; and what the frame being recorded uses
+int  g_pq_said = -1;
 ID3D12DescriptorHeap *g_heap  = nullptr;
 UINT                  g_inc   = 0;
 DXGI_FORMAT           g_fmt   = DXGI_FORMAT_UNKNOWN;
@@ -279,6 +284,9 @@ void release_all()
     IUnknown *u;
     u = g_down; rel(u); g_down = nullptr;
     u = g_res;  rel(u); g_res  = nullptr;
+    u = g_down_pq; rel(u); g_down_pq = nullptr;   // PK3
+    u = g_res_pq;  rel(u); g_res_pq  = nullptr;
+    g_pq_frame = false; g_pq_said = -1;
     u = g_rs;   rel(u); g_rs   = nullptr;
     u = g_heap; rel(u); g_heap = nullptr;
     for (unsigned i = 0; i < MAX_SETS; ++i)
@@ -335,6 +343,7 @@ void read_look(const char *buf, size_t got)
     g_depth  = key_flag(buf, got, "ResidualDepth");
     g_gain   = key_float(buf, got, "ResidualGain", 1.0f, 0.0f, 2.0f);
     g_sharp  = key_float(buf, got, "ResidualSharpness", 0.0f, 0.0f, 1.0f);
+    g_pq_key = key_flag(buf, got, "HdrFollow");   // PK3
     g_color  = key_float(buf, got, "ResidualColor", 0.90f, 0.0f, 1.0f);
     g_mode   = key_flag(buf, got, "ResidualMode") ? 1u
              : ((mgpu::config::find(buf, got, "ResidualMode") != nullptr) ? 0u : 1u);
@@ -422,6 +431,40 @@ HRESULT make_tex(ID3D12Device *dev, unsigned w, unsigned h, DXGI_FORMAT fmt, ID3
     return dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                         IID_PPV_ARGS(out));
+}
+
+// PK3. The second pair, on the root signature the first one uses. Not up: every frame uses the first pair, as without the key.
+void build_pq(ID3D12Device *dev, pfn_d3dcompile compile)
+{
+    ID3D12PipelineState *made[2] = { nullptr, nullptr };
+    const char *entry[2] = { "CS_Down", "CS_Resolve" };
+    char line[600];
+    for (int i = 0; i < 2; ++i)
+    {
+        ID3DBlob *cs = nullptr, *err = nullptr;
+        HRESULT hr = compile(kHLSL_PQ, strlen(kHLSL_PQ), "residual_pq", nullptr, nullptr, entry[i], "cs_5_0", 0, 0, &cs, &err);
+        if (SUCCEEDED(hr) && cs != nullptr)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = g_rs;
+            pd.CS.pShaderBytecode = cs->GetBufferPointer();
+            pd.CS.BytecodeLength = cs->GetBufferSize();
+            hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&made[i]));
+        }
+        if (FAILED(hr) || made[i] == nullptr)
+        {
+            snprintf(line, sizeof line, "[MGPU][PK3] HDR kernel '%s' did not come up: 0x%08X %.300s - HDR10 pictures go through the "
+                     "ordinary kernels this run.", entry[i], (unsigned)hr, (err != nullptr) ? (const char *)err->GetBufferPointer() : "");
+            mgpu::diag::warn(line);
+            if (err != nullptr) err->Release();
+            if (cs != nullptr) cs->Release();
+            if (made[0] != nullptr) made[0]->Release();
+            return;
+        }
+        if (err != nullptr) err->Release();
+        cs->Release();
+    }
+    g_down_pq = made[0]; g_res_pq = made[1];
 }
 
 bool build_kernels(ID3D12Device *dev)
@@ -526,6 +569,7 @@ bool build_kernels(ID3D12Device *dev)
     hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_heap));
     if (FAILED(hr)) return false;
     g_inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (g_pq_key && g_fmt == DXGI_FORMAT_R10G10B10A2_UNORM) build_pq(dev, compile);   // PK3: never fails the arm
     return true;
 }
 
@@ -952,7 +996,15 @@ void before(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_N
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_rs);
-    cl->SetPipelineState(g_down);
+    // PK3: decided once per evaluate, here; after() lays the change back with the same pair.
+    g_pq_frame = g_res_pq != nullptr && mgpu::chain::game_is_pq();
+    if (g_res_pq != nullptr && g_pq_said != (g_pq_frame ? 1 : 0))
+    {
+        g_pq_said = g_pq_frame ? 1 : 0;
+        mgpu::diag::info(g_pq_frame ? "[MGPU][PK3] HdrFollow: the game presents HDR10 - the model is shown an ordinary picture and its change is laid back in HDR."
+                                    : "[MGPU][PK3] HdrFollow: the game presents an ordinary (SDR) picture.");
+    }
+    cl->SetPipelineState(g_pq_frame ? g_down_pq : g_down);
     consts_t c{};
     c.native_w = g_nw; c.native_h = g_nh; c.depth_w = ps.ww; c.depth_h = ps.wh;
     cl->SetComputeRoot32BitConstants(0, 10, &c, 0);
@@ -1030,7 +1082,7 @@ void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NG
         ID3D12DescriptorHeap *heaps[1] = { g_heap };
         cl->SetDescriptorHeaps(1, heaps);
         cl->SetComputeRootSignature(g_rs);
-        cl->SetPipelineState(g_res);
+        cl->SetPipelineState(g_pq_frame ? g_res_pq : g_res);   // PK3
         consts_t c{};
         c.native_w = g_nw; c.native_h = g_nh;
         c.depth_w = (depth != nullptr) ? dw : g_nw;

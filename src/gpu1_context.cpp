@@ -61,6 +61,7 @@
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
+#include "auto_cap.hpp"    // PK3
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
@@ -9531,6 +9532,7 @@ namespace
 
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 payload_bytes = 0, slot_bytes = 0;
+        bool pk_check_off = false;         // PK3: MVecCheck=0, read at the arm
         bool pack_on = false;              // PK1: the colour region holds a packed picture (both halves are up)
         UINT width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -12325,6 +12327,7 @@ namespace {
             std::lock_guard<std::mutex> mlk(s.mvec_cs);
             s.mvec_live.store(false, std::memory_order_release);
         }
+        mgpu::autocap::release();   // PK3: its watcher waits on the produced fence; lets a held game go
         mgpu::latsplit::release();   // R402: stops its two watcher threads (they wait on the stage / produced fences)
         mgpu::stage::release();   // R333: drains the GPU 0 copy queue that writes gxfer, before gxfer goes
         if (s.gxfer != nullptr) { s.gxfer->Release(); s.gxfer = nullptr; }
@@ -20515,7 +20518,10 @@ static void r409_signal_door(void *queue_v)
     const unsigned long long n = s.produced_a.load(std::memory_order_acquire);
     ID3D12CommandQueue *gq = reinterpret_cast<ID3D12CommandQueue *>(queue_v);
     if (f != nullptr && n != 0ull && gq != nullptr && mgpu::stage::signal(gq, f, n))
+    {
         s.sig_gsignaled.store(n, std::memory_order_relaxed);   // R275: the drain target
+        mgpu::autocap::announced(n, f);   // PK3: inside the gate teardown waits for
+    }
     s.sig_inflight.fetch_sub(1u, std::memory_order_seq_cst);
 }
 
@@ -21858,8 +21864,10 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         if (pk.tail_off > s.slot_bytes) pk.tail_off = s.slot_bytes;
         const bool pk_try = s.copy_queue && !ini_read_srgb_input() && mgpu::pack::wanted();
         s.pack_on = false;
+        s.pk_check_off = ini_read_sr_int("MVecCheck", 1, 0, 1) == 0;   // PK3
         if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr);
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
+        mgpu::autocap::arm();   // PK3 (FrameCapAuto=1)
         // R300h (T1.16a, Gpu0Timers=1 only): GPU 0 timestamps on the game's device. A failure only turns
         // the measurement off. Read from the key here, not from a module configured later (Dom's T1.16 defect).
         if (SUCCEEDED(h) && mgpu::t119::gpu0_timers()) (void)mgpu::p0t::init(gdev, gq);
@@ -26125,7 +26133,17 @@ void stream_poll()
                 // R280e: on the virtual-target path the judge never closes (no probe budget);
                 // after the first verdict it runs every 1000 frames instead of every 100.
                 const bool x_judge = g_mvec_x_active.load(std::memory_order_relaxed);
-                const bool r309_base = (x_judge && (s.x_verdicts == 0u || (f % 1000ull) < 100ull)) || (s.cp_n < (s.learn_on ? 40u : 24u) && !s.cp_written);
+                // PK3 (MVecCheck=0): on a title whose own route delivers its vectors, R258's verdict is not used and nothing is
+                // written, so its 24 probes (two raw pictures and the vectors read back each) are not taken. Asked only while
+                // probes would still run.
+                const bool pk_no_check = !x_judge && s.cp_n < 24u && !s.cp_written && s.pk_check_off && own_route_delivered() != 0;
+                if (pk_no_check && s.learn_on)
+                {   // what the first scored probe does on such a title (R280o / R289, above)
+                    s.learn_on = false; s.learn_write = false;
+                    g_mv_cand_req.store(-1, std::memory_order_relaxed);
+                    mgpu::diag::info("[MGPU][PK3] MVecCheck=0: the game's own route delivers its vectors, so the first-launch check of them is not run.");
+                }
+                const bool r309_base = (x_judge && (s.x_verdicts == 0u || (f % 1000ull) < 100ull)) || (s.cp_n < (s.learn_on ? 40u : 24u) && !s.cp_written && !pk_no_check);
                 if (s.r310_cost && !s.r309_on)   // R310: ProbeCost without the judge - a COST line every 5 minutes
                 {
                     const unsigned long long r310_now = GetTickCount64();
@@ -28220,6 +28238,7 @@ void stream_poll()
             if (SUCCEEDED(h))
             {
                 s.nf->SetEventOnCompletion(s.nf_value, s.nev);
+                if (run_nr) mgpu::autocap::began(f, use_cq ? s.ll_copy_ms : 0.0);   // PK3
                 // DEFECT E. THE ONLY BLOCKING CALL IN THIS FUNCTION, AND IT
                 // RUNS WITH THE MUTEX RELEASED. What the game thread does while
                 // we are here is exactly what it should be free to do: record
@@ -28248,6 +28267,7 @@ void stream_poll()
                     lk.lock();
                     r388_hold.begin();
                 }
+                if (run_nr && wr == WAIT_OBJECT_0) mgpu::autocap::ended(f);   // PK3
                 if (mgpu::t119::perf_active()) mgpu::perf::job_done();   // R300e1
                 if (wr != WAIT_OBJECT_0)
                 {

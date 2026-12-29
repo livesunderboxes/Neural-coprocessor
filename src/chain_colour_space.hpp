@@ -50,6 +50,9 @@ void apply_colour_space(IDXGISwapChain3 *sc3);
 // (scRGB), 3 HDR10 ST.2084, 4 HDR10 HLG. One relaxed store.
 void note_game_colour_space(int code);
 
+// PK3: the game's chain is HDR10 (PQ) as last recorded. One relaxed load.
+bool game_is_pq();
+
 // R369: called on the bridge side once per present, before Present. Does nothing
 // unless the key read `auto` at creation and the game's recorded colour space
 // differs from the one the chain was last decided for.

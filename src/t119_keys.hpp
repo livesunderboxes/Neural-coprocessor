@@ -47,6 +47,7 @@ namespace mgpu::t119
     bool panel_persist();        // PanelPersist=1            T1.17-PERSIST
     bool frame_cap_present();    // a FrameCap line exists    T1.1
     int  frame_cap();            // its value (0 = off)
+    bool frame_cap_auto();       // PK3 (FrameCapAuto=1): the game starts a frame when the neural card is nearly ready for it (auto_cap.hpp)
     bool frame_cap_after();      // PK2 (FrameCapAfter=1): the cap sleeps after the frame was presented and announced, not before
     void set_frame_cap(int v);   // the panel's live value
 }

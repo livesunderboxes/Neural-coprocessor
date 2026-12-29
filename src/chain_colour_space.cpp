@@ -272,6 +272,8 @@ void bridge_chain_resized() {
         g_acted.store(-1, std::memory_order_relaxed);
 }
 
+bool game_is_pq() { return g_game_cs.load(std::memory_order_relaxed) == 3; }   // PK3
+
 void note_game_colour_space(int code) {
     if (code < 0 || code > 4)
         code = 0;
