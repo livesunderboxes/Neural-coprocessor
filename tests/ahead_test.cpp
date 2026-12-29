@@ -72,6 +72,26 @@ int main()
     printf("  steps of 1/1023, on average: the model's change %.1f | shown ahead against the real thing %.2f | without following the vectors %.1f\n", off(real, B, 24), off(ahead, real, 24), off(stuck, real, 24));
     check(off(real, B, 24) > 30, "the change is there"); check(off(ahead, real, 24) < 2.5, "moved along, it is the change this frame gets"); check(off(stuck, real, 24) > 4 * off(ahead, real, 24), "and it does follow the vectors"); check(again == ahead, "the same again with the other descriptors");
     ID3D12Resource *odd = tex(320, 160, DXGI_FORMAT_R8G8B8A8_UNORM, mv, R); k.before = b0; k.after = a0; check(!mgpu::ahead::record(cl, k, tB, odd, 1, 1, 0), "vectors in a format it cannot read are refused");
+    mgpu::ahead::release();
+    {   // PK13: was it right? The model on the shown frame does what was expected, then the opposite, then nothing.
+        namespace A = mgpu::ahead; auto done = [](unsigned long long v) -> bool { return fe->GetCompletedValue() >= v; }; A::match m; k.evals = 1;
+        A::check(true, true); why[0] = 0; check(A::create(k, why, sizeof why) && why[0] == 0, "create() with the check"); if (why[0]) printf("  %s\n", why);
+        unsigned long long f = 0; auto next = [&](ID3D12Resource *b, ID3D12Resource *a, unsigned evals) { k.before = b; k.after = a; k.evals += evals; const bool ok = A::record(cl, k, tB, tm, 1.f / 320, 1.f / 160, (unsigned)(f & 1u)); if (ok) A::sent(++f, fv + 1); go(); return ok; };
+        check(next(b0, a0, 1) && !A::collect(done, m), "the first frame has nothing to be checked against");
+        check(next(b1, a1, 1) && A::collect(done, m) && m.frame == 1, "the second carries the check of the first"); printf("  the model did what was expected: right %.1f%% (as it is %.1f%%), the change %.1f of 255, poor %.0f%%\n", 100 * m.shown, 100 * m.plain, 255 * m.change, 100 * m.poor);
+        check(m.shown > .85f && fabsf(m.shown - m.plain) < .01f && m.change > .03f && m.poor < .15f, "and says that it was right"); check(!A::collect(done, m), "a check is given out once");
+        // from here on: before = B as the model got it, after = what it made of it, and the next frame shown is B again with B's vectors at rest
+        auto opposite = [&](const std::vector<unsigned> &s, float dx) { auto good = model(s, dx), v = s; for (size_t i = 0; i < s.size(); ++i) { float c[3]; for (int j = 0; j < 3; ++j) c[j] = 2 * un(s[i], j) - un(good[i], j); v[i] = pk(c[0], c[1], c[2]); } return v; };
+        ID3D12Resource *an = tex(w, h, F, opposite(sB, 8), U), *none = tex(w, h, F, sB, U); std::vector<unsigned> z((size_t)320 * 160); ID3D12Resource *still = tm; tm = tex(320, 160, DXGI_FORMAT_R16G16_FLOAT, z, R);
+        const auto trusted = [&] { next(b1, a1, 1); return off(read(A::out(), U), B, 24); }(); for (int i = 0; i < 6; ++i) { next(b1, i & 1 ? a1 : an, 1); (void)A::collect(done, m); }
+        next(b1, an, 1); check(A::collect(done, m), "a check every frame"); const double wary = off(read(A::out(), U), B, 24); printf("  the model turns about every frame: right %.1f%% (as it is %.1f%%), poor %.0f%% | the picture is moved from the game's own by %.1f, before by %.1f\n", 100 * m.shown, 100 * m.plain, 100 * m.poor, wary, trusted);
+        check(m.shown < .2f && m.poor > .8f && m.shown >= m.plain, "it sees that nothing was right"); check(wary < .45 * trusted, "and relies on the change less");
+        A::check(true, false); next(b1, a1, 1); check(off(read(A::out(), U), B, 24) > .95 * trusted, "with the map off the change is used as it is"); A::check(true, true);
+        for (int i = 0; i < 8; ++i) next(b1, a1, 1); check(off(read(A::out(), U), B, 24) > .9 * trusted, "the trust comes back"); next(b1, none, 1); while (A::collect(done, m)) {} next(b1, none, 1); while (A::collect(done, m)) {} check(m.change < .002f, "a frame the model leaves alone has no change to be right about");
+        const unsigned long long at = f; next(b1, a1, 2); check(!A::collect(done, m), "an evaluate in between: nothing is compared"); next(b1, a1, 1); check(A::collect(done, m) && m.frame == at + 1, "and then again");
+        for (int i = 0; i < 9; ++i) { k.evals += 1; (void)A::record(cl, k, tB, tm, 0, 0, i & 1); go(); } next(b1, a1, 1); next(b1, a1, 1); check(A::collect(done, m), "lists that were never sent do not use the read-backs up");
+        tm = still; A::tally t; m = A::match{}; m.change = .001f; check(!t.add(m) && t.n == 0, "a still frame does not count"); m.change = .05f; m.shown = .8f; m.plain = .7f; for (unsigned i = 1; i < A::tally::WINDOW; ++i) if (t.add(m)) ++bad; check(t.add(m) && t.helps(), "a full window, and the map helps"); t.clear(); m.shown = .6f; t.add(m); check(!t.helps(), "or does not");
+    }
     mgpu::ahead::release(); check(!mgpu::ahead::up(), "release()");
     if (iq != nullptr) { const UINT64 n = iq->GetNumStoredMessages(); unsigned e = 0; for (UINT64 i = 0; i < n; ++i) { SIZE_T z = 0; iq->GetMessage(i, nullptr, &z); std::vector<char> m(z); auto *p = (D3D12_MESSAGE *)m.data(); iq->GetMessage(i, p, &z); if (p->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) { ++e; printf("  %s\n", p->pDescription); } } printf("  debug layer: %u error(s) in %llu message(s)\n", e, (unsigned long long)n); check(e == 0, "the debug layer has no complaint"); }
     else check(!layer, "the debug layer is on but its messages cannot be read");

@@ -1021,7 +1021,7 @@ bool kit_of(unsigned pi, mgpu::ahead::kit &k)
     k.down = g_pq_frame ? g_down_pq : g_down; k.resolve = g_pq_frame ? g_res_pq : g_res;
     k.before = ps->sin; k.after = ps->sout; k.before_state = ps->sin_state; k.after_state = ps->sout_state;
     k.ww = ps->ww; k.wh = ps->wh; k.nw = g_nw; k.nh = g_nh; k.raw = g_raw; k.view = g_fmt;
-    k.gain = g_gain; k.sharp = g_sharp; k.color = g_color;
+    k.gain = g_gain; k.sharp = g_sharp; k.color = g_color; k.evals = ps->evals;
     return true;
 }
 

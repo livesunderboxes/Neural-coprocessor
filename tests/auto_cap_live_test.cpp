@@ -14,7 +14,7 @@
 #include "diag.hpp"
 #include "t119_keys.hpp"
 namespace mgpu::diag { void info(const char *l) { printf("  %s\n", l); } void warn(const char *l) { info(l); } void error(const char *l) { info(l); } }
-namespace mgpu::t119 { bool frame_cap_auto() { return true; } }
+namespace mgpu::t119 { bool frame_cap_auto() { return true; } bool step_even() { return true; } }
 
 struct fake_fence : ID3D12Fence
 {

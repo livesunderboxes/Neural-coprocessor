@@ -40,6 +40,7 @@ unsigned long long g_n = 0ull, g_held_n = 0ull, g_back_n = 0ull;
 double g_win_t = 0.0;
 double g_tk_sum = 0.0, g_tk_max = 0.0, g_age_sum = 0.0;                      // PK9
 unsigned long long g_pictured = 0ull;                                        // PK10
+double g_sp_last = 0.0, g_sp_prev = 0.0, g_sp_sum = 0.0, g_sp_sq = 0.0, g_sp_turn = 0.0; unsigned long long g_sp_n = 0ull;   // PK12: from step to step, this window
 unsigned long long g_tk_n = 0ull, g_tk_held = 0ull, g_tk_frames = 0ull, g_age_n = 0ull;
 std::atomic<bool> g_tk_on{false}; unsigned g_tk_said = 0u;
 
@@ -117,6 +118,12 @@ void report(double t)   // g_m held
              g_age_n != 0ull ? g_age_sum / (double)g_age_n : 0.0);
     mgpu::diag::info(l);
     g_tk_sum = g_tk_max = g_age_sum = 0.0; g_tk_n = g_tk_held = g_tk_frames = g_age_n = 0ull;
+    if (g_sp_n < 100ull) return;
+    const double m = g_sp_sum / (double)g_sp_n, v = g_sp_sq / (double)g_sp_n - m * m;
+    snprintf(l, sizeof l, "[MGPU][PK12] StepEven=%d, same window: the game's steps are %.2f ms apart, varying by %.2f, and one differs from the next by %.2f on average "
+             "(about 1.1 times the variation when it is chance, twice it when they take turns)", g_t.even ? 1 : 0, m, v > 0.0 ? std::sqrt(v) : 0.0, g_sp_turn / (double)g_sp_n);
+    mgpu::diag::info(l);
+    g_sp_sum = g_sp_sq = g_sp_turn = 0.0; g_sp_n = 0ull;
 }
 }
 
@@ -126,7 +133,8 @@ void arm()
     if (!mgpu::t119::frame_cap_auto()) return;
     {
         std::lock_guard<std::mutex> lk(g_m);
-        g_c.reset(); g_seen = 0ull;
+        g_c.reset(); g_seen = 0ull; g_t.even = mgpu::t119::step_even();   // PK12
+        g_sp_last = g_sp_prev = g_sp_sum = g_sp_sq = g_sp_turn = 0.0; g_sp_n = 0ull;
         g_t.reset(); g_carries.store(0ull); g_tk_sum = g_tk_max = g_age_sum = 0.0; g_tk_n = g_tk_held = g_tk_frames = g_age_n = 0ull; g_tk_on = false; g_tk_said = 0u;
         g_wait_sum = g_wait_max = g_back_sum = 0.0; g_n = g_held_n = g_back_n = 0ull; g_win_t = now_ms();
     }
@@ -184,6 +192,11 @@ void tick(unsigned long long id)
     }
     t = now_ms();
     g_t.released(id, t);
+    {   // PK12: how even the steps are, whatever holds them
+        const double d = g_sp_last > 0.0 ? t - g_sp_last : 0.0;
+        g_sp_last = t;
+        if (d > 0.0 && d < 100.0) { ++g_sp_n; g_sp_sum += d; g_sp_sq += d * d; if (g_sp_prev > 0.0) g_sp_turn += std::fabs(d - g_sp_prev); g_sp_prev = d; } else g_sp_prev = 0.0;
+    }
     ++g_tk_n;
     if (t - t0 > 0.1) { ++g_tk_held; g_tk_sum += t - t0; if (t - t0 > g_tk_max) g_tk_max = t - t0; }
     if (mine != g_tk_on)

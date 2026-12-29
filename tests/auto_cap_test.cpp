@@ -86,14 +86,14 @@ static void check(bool ok, const char *what) { if (!ok) { ++bad; printf("   FAIL
 // PK9. The game as it really is (Tequila's own log of 2026-12-29): one thread steps the world from the input, one records, one shows.
 // "input" is the moment the step may start. mode 0: held in Present, 1: held at the step (FrameCapTick), 2: no cap.
 struct chain { double tick, rec, gpu, nr, copy, link, turn, noise, wave; unsigned drop = 0; double blind_from = 1e18, blind_to = 1e18; };   // drop: every so many steps one is never shown; blind: presents without a number
-struct outcome { double fps, card, total, missed, idle5090, idle5070, hold, sd; };
+struct outcome { double fps, card, total, missed, idle5090, idle5070, hold, sd, step_sd, turns, off; };   // step_sd, turns: from step to step, and how the one goes with the next (-1: in turn). off: the world's step against the picture's
 static outcome run_chain(const chain &s,int mode,double secs,unsigned seed){
   std::mt19937 rng(seed); std::normal_distribution<double> nd; auto jit=[&](double v,double r){double k=1+r*nd(rng); return v*std::clamp(k,.6,1.8);};
-  const double DT=.05, END=secs*1000; controller c; mgpu::autocap::tick_gate g;
+  const double DT=.05, END=secs*1000; controller c; mgpu::autocap::tick_gate g; g.even=mode==2; if(mode==2) mode=1;
   struct fr{double tick=0,arr=1e18,gpu=0,sig=0;}; std::vector<fr>F(1);
   int ts=0; double t_until=0; unsigned long long K=0; std::vector<double> T(1,0); // the thread that steps
   int rs=0,ps=0; double r_until=0,hold_to=0,rel_t=0; unsigned long long rK=0; unsigned long long f=0,f_tick=0; double gpu_free=0,gidle=0; unsigned long long arrived=0,taken=0,nf=0,latched=0,passed=0;
-  bool nb=false; double n_end=0,latch_at=0,est=25,cq=0,nidle=0,holdsum=0; std::vector<double> d1,d2,ends; long frames=0;
+  bool nb=false; double n_end=0,latch_at=0,est=25,cq=0,nidle=0,holdsum=0; std::vector<double> d1,d2,ends,began; long frames=0;
   for(double t=0;t<END;t+=DT){ double w=1+s.wave*std::sin(t/2300.)+.5*s.wave*std::sin(t/710.);
     // the thread that steps: 0 may begin, 1 held, 2 working, 3 waits for the one that records
     if(ts==0){ ++K; T.push_back(t); ts=1; }
@@ -109,12 +109,13 @@ static outcome run_chain(const chain &s,int mode,double secs,unsigned seed){
     if(ps==2&&t>=F[f].sig&&(f<3||F[f-2].gpu<=t)){ F[f].arr=std::max(F[f].gpu,t)+s.link; ++frames; if(t>=s.blind_from&&t<s.blind_to){g.row=0;g.F=f;} else g.announced(f,f_tick); if(mode==0||(mode==1&&!g.ready(t))){hold_to=t+60; ps=3;} else {ps=0; rel_t=t; c.released(f+1,t);} }
     while(arrived<f&&F[arrived+1].arr<=t&&F[arrived+1].arr>0&&F[arrived+1].arr<1e17){++arrived; c.arrived(arrived,t); g.arrived(arrived,t); if(t>2000)d1.push_back(F[arrived].gpu-F[arrived].tick);}
     if(nb&&latched==0&&t>=latch_at&&arrived>nf){latched=arrived; cq=std::max(cq,t)+s.copy;}
-    if(nb&&t>=n_end){nb=false; c.ended(nf,t); if(t>2000){d2.push_back(t-F[nf].tick); ends.push_back(t);} }
+    if(nb&&t>=n_end){nb=false; c.ended(nf,t); if(t>2000){d2.push_back(t-F[nf].tick); ends.push_back(t); began.push_back(F[nf].tick);} }
     if(!nb){ unsigned long long p=0; bool cp=false; if(latched>taken&&arrived-latched<=1){p=latched;cp=true;} else if(arrived>taken)p=arrived; latched=0;
       if(p){ if(taken&&t>2000)passed+=p-taken-1; double sub=t+s.turn,wk=jit(s.nr,s.noise*.6); if(!cp)cq=std::max(cq,sub)+s.copy; double wt=std::max(0.,cq-sub); taken=nf=p; nb=true; n_end=sub+wt+wk; latch_at=sub+std::max(0.,est-s.copy-1.5); est=wk; c.began(p,sub,s.copy);} else if(t>2000)nidle+=DT; }
   }
   auto mean=[](std::vector<double>&v){double m=0;for(double x:v)m+=x;return v.empty()?0:m/v.size();}; double sp=(END-2000)/1000; double gm=0,gv=0; for(size_t i=1;i<ends.size();++i)gm+=ends[i]-ends[i-1]; gm/=ends.size()-1; for(size_t i=1;i<ends.size();++i)gv+=std::pow(ends[i]-ends[i-1]-gm,2);
-  return {ends.size()/sp,mean(d1),mean(d2),100.*passed/std::max<double>(1,passed+ends.size()),gidle/std::max<size_t>(1,d1.size()),100*nidle/(END-2000),holdsum/std::max(1l,frames),std::sqrt(gv/ends.size())};
+  std::vector<double> ds; double off=0,v0=0,v1=0; for(size_t i=1;i<began.size();++i){ds.push_back(began[i]-began[i-1]); off+=std::fabs(ends[i]-ends[i-1]-ds.back());} const double dm=mean(ds); for(size_t i=0;i<ds.size();++i){v0+=(ds[i]-dm)*(ds[i]-dm); if(i)v1+=(ds[i]-dm)*(ds[i-1]-dm);}
+  return {ends.size()/sp,mean(d1),mean(d2),100.*passed/std::max<double>(1,passed+ends.size()),gidle/std::max<size_t>(1,d1.size()),100*nidle/(END-2000),holdsum/std::max(1l,frames),std::sqrt(gv/ends.size()),std::sqrt(v0/std::max<size_t>(1,ds.size())),v1/std::max(v0,1e-9),off/std::max<size_t>(1,ds.size())};
 }
 
 int main()
@@ -195,6 +196,20 @@ int main()
             check(r[0].card > x.was_lo && r[0].card < x.was_hi, "the simulated game no longer resembles the measured one");
             check(r[0].total - r[1].total > x.saves, "holding the step does not save what it should"); check(r[1].fps > r[0].fps * x.fps, "holding the step costs frame rate");
             check(r[1].missed < r[0].missed + 1.0, "holding the step loses frames"); check(r[1].sd < r[0].sd * 1.25 + .3 || x.z.drop, "holding the step makes it uneven");   // a step that is never shown is a gap either way
+        }
+    }
+    {   // PK12: the steps in turn. Measured in the 16:16 run of 2026-12-29: 40 and 15 ms from step to step where the game's card is the limit.
+        const chain calm = { 20, 8, 24.5, 22.8, 3.9, 1.8, .6, .04, .03 }, near5070 = { 17, 6, 19.5, 22.8, 3.9, 1.8, .6, .08, .08 }, card = { 17, 6, 27, 22.8, 3.9, 1.8, .6, .08, .06 }, small = { 15, 5, 18.5, 12.5, 2.4, 1.2, .9, .08, .08 },
+                    menu = { 8, 2, 4, 16.4, 3.7, 1.6, .5, .08, .05 }, cpu = { 30, 7, 15, 16, 3.9, 1.8, .6, .08, .05 }; chain dropped = near5070; dropped.drop = 37;
+        struct { const char *name; chain z; } C[] = { { "the game's card is the limit, a calm scene", calm }, { "the game's card is the limit", card }, { "the neural card is the limit", near5070 }, { "3840x1600", small }, { "a menu", menu }, { "the CPU is the limit", cpu }, { "one step in 37 is never shown", dropped } };
+        printf("steps kept even, mean of 12 runs\n"); int i = 0;
+        for (auto &x : C)
+        {
+            outcome r[2]{}; for (int m = 0; m < 2; ++m) for (unsigned k = 0; k < 12; ++k) { const outcome o = run_chain(x.z, m + 1, 40, 50 + k); r[m].fps += o.fps / 12; r[m].total += o.total / 12; r[m].missed += o.missed / 12; r[m].sd += o.sd / 12; r[m].step_sd += o.step_sd / 12; r[m].turns += o.turns / 12; r[m].off += o.off / 12; }
+            printf("  %-44s %5.1f -> %5.1f fps, to picture %5.1f -> %5.1f ms, steps vary by %.1f -> %.1f ms (in turn %5.2f -> %5.2f), world against screen %.1f -> %.1f ms, pictures uneven %.1f -> %.1f\n", x.name, r[0].fps, r[1].fps, r[0].total, r[1].total,
+                   r[0].step_sd, r[1].step_sd, r[0].turns, r[1].turns, r[0].off, r[1].off, r[0].sd, r[1].sd);
+            check(r[1].fps > r[0].fps * .99, "even steps cost frame rate"); check(r[1].total < r[0].total + .5, "even steps cost delay"); check(r[1].missed < r[0].missed + .5, "even steps lose frames"); check(r[1].off < r[0].off + .1, "even steps do not help the world keep time");
+            if (i++ == 0) { check(r[0].step_sd > 3 && r[0].turns < -.8, "the simulator no longer shows the steps taking turns"); check(r[1].step_sd < 1.2 && r[1].turns > 0 && r[1].off < r[0].off * .5, "the steps still take turns"); }
         }
     }
     controller c; check(c.due(5, 100.0) == 100.0, "it holds before it has measured anything");

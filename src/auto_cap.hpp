@@ -130,14 +130,26 @@ struct tick_gate
     unsigned long long F = 0ull, shown_seq = 0ull;         // the frame announced last, and which step it was
     double lead = 0.0, miss = 1.0;                         // from the start of a step to its frame being across the link
     unsigned lead_n = 0u, row = 0u;                        // row: frames in a row with a known step
+    // PK12 - StepEven=1. Both rules below look two frames back, so the odd steps and the even ones each keep their own time and nothing
+    // ties the two together. Measured 2026-12-29 16:26 (5120x2160, the game's card the limit): 40 and 15 ms in turn from step to step, while
+    // the pictures went out every 26 ms. The world moved far, then little, at an even beat on screen. So a step that may begin early
+    // is drawn halfway to where the rhythm of the steps before it would have it.
+    static constexpr double DRAW = 0.5, FOLLOW = 0.1;
+    bool even = false; double pace = 0.0;                  // pace: from one step to the next, followed slowly
 
-    void reset() { *this = tick_gate{}; }
+    void reset() { const bool e = even; *this = tick_gate{}; even = e; }
 
     bool again(unsigned long long id) const { return seq != 0ull && id == newest; }
     const step *find(unsigned long long id) const { const step &s = steps[id % N]; return s.seq != 0ull && s.id == id ? &s : nullptr; }
 
     // the game may start step `id` from t on
-    void released(unsigned long long id, double t) { step &s = steps[id % N]; s.id = id; s.seq = ++seq; s.t = t; newest = id; }
+    void released(unsigned long long id, double t)
+    {
+        const double d = seq != 0ull ? t - steps[newest % N].t : 0.0;
+        if (d <= 0.0 || d > 100.0) pace = 0.0;                 // a stall: the rhythm begins again
+        else pace = pace <= 0.0 ? d : pace + FOLLOW * (d - pace);
+        step &s = steps[id % N]; s.id = id; s.seq = ++seq; s.t = t; newest = id;
+    }
 
     // frame f was announced; the present before it carried step `id`
     void announced(unsigned long long f, unsigned long long id)
@@ -189,6 +201,7 @@ struct tick_gate
         // Rule 2, the game's card is the limit: never more than two frames under way. Reflex does better where it can;
         // GRACE leaves it room, so that the card is not left without work.
         if (k >= 3ull) { const double b = when(k - 2ull) - GRACE; if (b > at) at = b; }
+        if (even && pace > 0.0) { const double beat = steps[newest % N].t + pace; if (at < beat) at += DRAW * (beat - at); }   // PK12
         const double top = t + 2.0 * (c.work + c.turn);
         return at < t ? t : at > top ? top : at;
     }

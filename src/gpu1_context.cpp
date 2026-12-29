@@ -9542,6 +9542,8 @@ namespace
         bool pack_on = false;              // PK1: the colour region holds a packed picture (both halves are up)
         bool ahead_on = false;             // PK10 (ShowAhead=1): a frame is shown before its own evaluate (ahead.hpp)
         unsigned long long ahead_n = 0ull, ahead_not = 0ull;
+        mgpu::ahead::tally ahead_t;        // PK13
+        bool ahead_check = false, ahead_trust = false;
         bool ahead_said = false;
         bool send_first = false;           // PK8 (SubmitEarly=1): the evaluate is submitted before frame generation is recorded
         bool lanes_on = false;             // PK5: the depth region holds depth and vectors packed together (both halves are up)
@@ -21921,6 +21923,11 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.pk_check_off = ini_read_sr_int("MVecCheck", 1, 0, 1) == 0;   // PK3
         s.ahead_on = ini_read_sr_int("ShowAhead", 0, 0, 1) == 1;   // PK10
         s.ahead_n = s.ahead_not = 0ull; s.ahead_said = false;
+        s.ahead_t = mgpu::ahead::tally{};   // PK13
+        s.ahead_check = s.ahead_on && ini_read_sr_int("AheadCheck", 0, 0, 1) == 1; s.ahead_trust = s.ahead_check && ini_read_sr_int("AheadTrust", 0, 0, 1) == 1;
+        mgpu::ahead::check(s.ahead_check, s.ahead_trust);
+        if (s.ahead_check) mgpu::diag::info(s.ahead_trust ? "[MGPU][PK13] AheadCheck=1, AheadTrust=1: every picture shown ahead is compared with what the model then made of it, and where the moved change keeps missing less of it is used."
+                                                          : "[MGPU][PK13] AheadCheck=1: every picture shown ahead is compared with what the model then made of it.");
         if (s.ahead_on) mgpu::diag::info("[MGPU][PK10] ShowAhead=1: each frame is shown with the model's last change moved onto it, before its own evaluate runs.");
         s.send_first = ini_read_sr_int("SubmitEarly", 0, 0, 1) == 1;   // PK8
         if (s.send_first) mgpu::diag::info("[MGPU][PK8] SubmitEarly=1: the evaluate goes to the neural card as soon as it is recorded; frame generation is recorded while it runs.");
@@ -24933,6 +24940,25 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
         }
 }
 
+// PK13 (AheadCheck=1; ahead.hpp): the checks that have run since. The last list is a frame old, so there is nothing to wait for.
+static void pk13_read(stream_state &s)
+{
+    mgpu::ahead::match m;
+    if (!s.ahead_check || !mgpu::ahead::collect(&mgpu::fgahead::done, m)) return;
+    auto mille = [](float v) { return (unsigned)(v * 1000.0f + 0.5f); };
+    if (m.change >= 0.002f) mgpu::live::mark(mgpu::live::MATCHED, m.frame, mille(m.shown) | mille(m.plain) << 16);
+    if (!s.ahead_t.add(m)) return;
+    const mgpu::ahead::tally &t = s.ahead_t;
+    const double n = (double)t.n; const bool stop = s.ahead_trust && !t.helps();
+    char l[420];
+    snprintf(l, sizeof l, "[MGPU][PK13] AheadCheck, last %u frames: %.1f%% of the model's change was already right in the picture shown ahead (%.1f%% with the change moved as it is; the worst frame %.1f%%) | "
+                          "less than half right in %.1f%% of the places it changes | the change itself %.1f of 255 on average | AheadTrust %s", t.n, 100.0 * t.shown / n, 100.0 * t.plain / n, 100.0 * t.low, 100.0 * t.poor / n,
+             255.0 * t.change / n, stop ? "did not help here: off from now on" : s.ahead_trust ? "on" : "off");
+    mgpu::diag::info(l);
+    if (stop) { s.ahead_trust = false; mgpu::ahead::check(true, false); }
+    s.ahead_t.clear();
+}
+
 // PK10 (ShowAhead=1; ahead.hpp). Frame f has been picked up and its evaluate recorded into s.nl, which has not been submitted. A list in
 // front of it makes f's picture from the change the evaluate before it left behind, and the in-between frame from that, and hands
 // the pair to the pacing thread. False: nothing was submitted and the frame goes the usual way.
@@ -24957,8 +24983,13 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     mgpu::ahead::kit k{};
     if (!mgpu::residual::kit_of(0u, k)) return no(s.produced > 600ull ? "the first pass does not run at a reduced size (NRS=1)" : nullptr);
     char why[240] = {};
-    if (!mgpu::ahead::up() && !mgpu::ahead::create(k, why, sizeof why)) { s.ahead_on = false; return no(why); }
+    if (!mgpu::ahead::up())
+    {
+        if (!mgpu::ahead::create(k, why, sizeof why)) { s.ahead_on = false; return no(why); }
+        if (why[0] != 0) { char l[320]; snprintf(l, sizeof l, "[MGPU][PK13] AheadCheck=1 cannot run (%s). Pictures are shown ahead without it.", why); mgpu::diag::warn(l); why[0] = 0; }
+    }
     if (!mgpu::fgahead::up() && !mgpu::fgahead::create(k.dev, s.nq, why, sizeof why)) { s.ahead_on = false; return no(why); }
+    pk13_read(s);
     ID3D12GraphicsCommandList *const cl = mgpu::fgahead::begin();
     if (cl == nullptr) return no(nullptr);
     const D3D12_RESOURCE_STATES C = D3D12_RESOURCE_STATE_COMMON, R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -24976,6 +25007,7 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     barrier(cl, s.tex_in[ii], R, C);
     if (!made) { mgpu::fgahead::cancel(); return no("the vectors are in a format it does not read"); }
     const unsigned long long v = mgpu::fgahead::submit(s.cqf, f);
+    mgpu::ahead::sent(f, v);                                                     // PK13
     (void)mgpu::fg::carried(v, f);                                               // false: record() had no free set, the picture on screen stays
     if (++s.ahead_n == 1ull)
     {

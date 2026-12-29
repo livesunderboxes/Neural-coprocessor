@@ -19,6 +19,14 @@
 // Where nothing in A looks like what is there now - something uncovered, a light switched - the change is taken from places close
 // by that do look like it, and where there are none the game's own pixel stays as it is. That is the whole guard: it needs no depth.
 //
+// WAS IT RIGHT? (PK13, AheadCheck=1)
+//
+// By the time the next frame is picked up the model has worked on this one, and both lie in the card's memory: what was shown and
+// what it should have been. They are compared in blocks, which gives two things. A number per frame, for the log and for LiveTrace: which
+// share of the model's change the moved one got right. And, with AheadTrust=1, a map: where the moved change keeps missing - an edge the
+// vectors do not follow, light that flickers - only that share of it is laid on the next frame. The check also works out what the
+// frame would have scored without the map, so a run says by itself whether the map helps. Where it does not, it is switched off.
+//
 // THE CONTRACT
 //   - ShowAhead=1 in mgpu.ini, read at the arm. Needs the residual on pass 1 (NRS=1), one pass, frame generation (FrameGen=3 or 4)
 //     and the copy queue. Anything missing: the frame goes the usual way, and one line says why.
@@ -39,6 +47,7 @@ struct kit
     unsigned ww = 0, wh = 0, nw = 0, nh = 0;           // the work extent, the native one
     DXGI_FORMAT raw = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN;
     float gain = 1.0f, sharp = 0.0f, color = 0.9f;
+    unsigned long long evals = 0ull;                   // PK13: evaluates of the pass so far, the frame's own among them
 };
 
 bool up();
@@ -50,4 +59,29 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
             unsigned parity);
 ID3D12Resource *out();                                 // the picture, UNORDERED_ACCESS before and after
 void release();
+
+// ---- PK13 ----
+struct match { unsigned long long frame = 0ull; float shown = 0.0f, plain = 0.0f, change = 0.0f, poor = 0.0f; };
+// shown: the share of the model's change that was on screen right, 0 to 1. plain: the same had the map not been used.
+// change: the change itself, a mean of 0 to 1. poor: the share of the picture where less than half was right.
+
+void check(bool on, bool trust);                       // before create()
+void sent(unsigned long long frame, unsigned long long value);         // the list record() went into was submitted; it is done when `value` is
+bool collect(bool (*done)(unsigned long long), match &m);              // the newest check that has run since the last call
+
+// Over a run: the means for the log, and whether the map earns its place. No graphics card in here (tests/ahead_test.cpp).
+struct tally
+{
+    static const unsigned WINDOW = 1200u;
+    double shown = 0.0, plain = 0.0, change = 0.0, poor = 0.0, low = 1.0; unsigned n = 0u;
+    // a frame the model hardly changed says nothing. true: a window is full, read it and clear() it
+    bool add(const match &m)
+    {
+        if (m.change < 0.002f) return false;
+        shown += m.shown; plain += m.plain; change += m.change; poor += m.poor; if (m.shown < low) low = m.shown;
+        return ++n >= WINDOW;
+    }
+    bool helps() const { return shown >= plain; }
+    void clear() { *this = tally{}; }
+};
 }

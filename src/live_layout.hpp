@@ -27,6 +27,8 @@ enum kind : std::uint32_t
     SHOWN_BETWEEN = 5u,   // a generated picture on the way to it was presented; arg = 0, 1, 2 within the pair
     SHOWN = 6u,        // it was presented; arg = 1 when that was the picture with the moved change
     ARMED = 7u,        // the stream started: frame numbers begin again
+    MATCHED = 8u,      // AheadCheck=1: how much of the model's change to this frame the picture with the moved change had right. arg: that share in
+                       // thousandths, and above bit 16 the share it would have had without the map (AheadTrust)
 };
 
 struct event

@@ -1,15 +1,17 @@
 #pragma once
 
-// PK10: the one kernel of ahead.cpp. See ahead.hpp.
+// PK10, PK13: the kernels of ahead.cpp. See ahead.hpp.
 namespace mgpu::ahead
 {
 inline const char kMove[] = R"(
-cbuffer C : register(b0) { uint gW; uint gH; uint gMw; uint gMh; float gUx; float gUy; uint gHasMv; uint gPad0; uint gPad1; uint gPad2; };
+cbuffer C : register(b0) { uint gW; uint gH; uint gMw; uint gMh; float gUx; float gUy; uint gHasMv; uint gTrustOn; uint gPad1; uint gPad2; };
 Texture2D<float4>   gBefore : register(t0);
 Texture2D<float4>   gAfter  : register(t1);
 Texture2D<float4>   gNow    : register(t2);
 Texture2D<float2>   gMv     : register(t3);
+Texture2D<float>    gTrust  : register(t4);   // PK13: how far the change can be relied on, by place
 RWTexture2D<float4> gOut    : register(u0);
+RWTexture2D<float>  gUsed   : register(u1);   // and how far it was, for the check that follows
 SamplerState        gLinear : register(s0);
 
 float unlike(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
@@ -57,7 +59,49 @@ void CS_Move(uint3 id : SV_DispatchThreadID)
         const float3 near = sum / max(all, 1e-4) * saturate(all * 1.5);
         change = lerp(change, near, smoothstep(0.05, 0.13, far));
     }
-    gOut[id.xy] = float4(saturate(now + change), 1.0);
+    const float trust = gTrustOn != 0 ? gTrust.SampleLevel(gLinear, at, 0) : 1.0;
+    gUsed[id.xy] = trust;
+    gOut[id.xy] = float4(saturate(now + change * trust), 1.0);
+}
+)";
+
+// PK13. The model has worked on the frame that was shown ahead: what did it do to it, and what had been put there? In blocks of 32 x 32
+// (every second pixel of each, 256 looks), and from that how far to rely on the moved change at that place in the next frame: the
+// share of it that turned out right, over the last few frames. Where nothing changes there is nothing to learn, and it stays at one.
+inline const char kCheck[] = R"(
+cbuffer C : register(b0) { uint gW; uint gH; uint gTw; uint gTh; float gKeep; float gLow; uint gOdd; uint gPad0; uint gPad1; uint gPad2; };
+Texture2D<float4>   gBefore : register(t0);   // the frame as the model was given it
+Texture2D<float4>   gAfter  : register(t1);   // what it made of it
+Texture2D<float4>   gShown  : register(t2);   // what had been shown
+Texture2D<float>    gUsed   : register(t3);   // how much of the moved change is in that
+struct tile { float same, size; float off, offAll, change, n; };
+RWStructuredBuffer<tile> gTiles : register(u0);
+RWTexture2D<float>       gTrust : register(u1);
+groupshared float4 gsA[256]; groupshared float2 gsB[256];
+
+[numthreads(16, 16, 1)]
+void CS_Check(uint3 g : SV_GroupID, uint3 l : SV_GroupThreadID, uint i : SV_GroupIndex)
+{
+    const uint2 p = g.xy * 32 + l.xy * 2 + uint2(gOdd & 1, gOdd >> 1);
+    gsA[i] = 0; gsB[i] = 0;
+    if (p.x < gW && p.y < gH)
+    {
+        const float3 b = gBefore.Load(int3(p, 0)).rgb, made = gAfter.Load(int3(p, 0)).rgb - b, put = gShown.Load(int3(p, 0)).rgb - b;
+        const float used = gUsed.Load(int3(p, 0));
+        const float3 all = put / max(used, 0.1);                                    // the moved change itself
+        gsA[i] = float4(dot(all, made), dot(all, all), dot(abs(put - made), 1), dot(abs(all - made), 1));
+        gsB[i] = float2(dot(abs(made), 1), 1);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (i != 0) return;
+    float4 a = 0; float2 b = 0;
+    [loop] for (uint k = 0; k < 256; ++k) { a += gsA[k]; b += gsB[k]; }
+    const uint at = g.y * gTw + g.x; tile t = gTiles[at];
+    t.same = t.same * gKeep + a.x; t.size = t.size * gKeep + a.y;
+    t.off = a.z; t.offAll = a.w; t.change = b.x; t.n = b.y * 3;
+    gTiles[at] = t;
+    const float calm = 0.05;                                                        // 256 looks at a change of 2 of 255
+    gTrust[g.xy] = clamp((t.same + calm) / (t.size + calm) * 1.05, gLow, 1.0);    // a change that is only finely noisy counts as right
 }
 )";
 }
