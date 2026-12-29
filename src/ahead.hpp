@@ -61,9 +61,10 @@ ID3D12Resource *out();                                 // the picture, UNORDERED
 void release();
 
 // ---- PK13 ----
-struct match { unsigned long long frame = 0ull; float shown = 0.0f, plain = 0.0f, change = 0.0f, poor = 0.0f; };
+struct match { unsigned long long frame = 0ull; float shown = 0.0f, plain = 0.0f, change = 0.0f, poor = 0.0f, stale = 0.0f; };
 // shown: the share of the model's change that was on screen right, 0 to 1. plain: the same had the map not been used.
 // change: the change itself, a mean of 0 to 1. poor: the share of the picture where less than half was right.
+// stale (PK14): how far the picture shown ahead was from the one the model was given, before any change. 0, or it was another frame.
 
 void check(bool on, bool trust);                       // before create()
 void sent(unsigned long long frame, unsigned long long value);         // the list record() went into was submitted; it is done when `value` is

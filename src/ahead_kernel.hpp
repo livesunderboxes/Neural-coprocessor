@@ -74,10 +74,11 @@ Texture2D<float4>   gBefore : register(t0);   // the frame as the model was give
 Texture2D<float4>   gAfter  : register(t1);   // what it made of it
 Texture2D<float4>   gShown  : register(t2);   // what had been shown
 Texture2D<float>    gUsed   : register(t3);   // how much of the moved change is in that
-struct tile { float same, size; float off, offAll, change, n; };
+Texture2D<float4>   gGiven  : register(t4);   // PK14: the frame as the picture shown ahead was made from it. The same as gBefore, or something is wrong
+struct tile { float same, size; float off, offAll, change, n, stale, pad; };
 RWStructuredBuffer<tile> gTiles : register(u0);
 RWTexture2D<float>       gTrust : register(u1);
-groupshared float4 gsA[256]; groupshared float2 gsB[256];
+groupshared float4 gsA[256]; groupshared float3 gsB[256];
 
 [numthreads(16, 16, 1)]
 void CS_Check(uint3 g : SV_GroupID, uint3 l : SV_GroupThreadID, uint i : SV_GroupIndex)
@@ -90,15 +91,15 @@ void CS_Check(uint3 g : SV_GroupID, uint3 l : SV_GroupThreadID, uint i : SV_Grou
         const float used = gUsed.Load(int3(p, 0));
         const float3 all = put / max(used, 0.1);                                    // the moved change itself
         gsA[i] = float4(dot(all, made), dot(all, all), dot(abs(put - made), 1), dot(abs(all - made), 1));
-        gsB[i] = float2(dot(abs(made), 1), 1);
+        gsB[i] = float3(dot(abs(made), 1), 1, dot(abs(gGiven.Load(int3(p, 0)).rgb - b), 1));
     }
     GroupMemoryBarrierWithGroupSync();
     if (i != 0) return;
-    float4 a = 0; float2 b = 0;
+    float4 a = 0; float3 b = 0;
     [loop] for (uint k = 0; k < 256; ++k) { a += gsA[k]; b += gsB[k]; }
     const uint at = g.y * gTw + g.x; tile t = gTiles[at];
     t.same = t.same * gKeep + a.x; t.size = t.size * gKeep + a.y;
-    t.off = a.z; t.offAll = a.w; t.change = b.x; t.n = b.y * 3;
+    t.off = a.z; t.offAll = a.w; t.change = b.x; t.n = b.y * 3; t.stale = b.z; t.pad = 0;
     gTiles[at] = t;
     const float calm = 0.05;                                                        // 256 looks at a change of 2 of 255
     gTrust[g.xy] = clamp((t.same + calm) / (t.size + calm) * 1.05, gLow, 1.0);    // a change that is only finely noisy counts as right

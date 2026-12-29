@@ -60,6 +60,7 @@
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "ahead.hpp"      // PK10: ShowAhead=1. Off unless set
+#include "unpack_first.hpp"   // PK14: with ShowAhead=1, the unpacking in front of it
 #include "live_line.hpp"  // PK11: LiveTrace=1. Off unless set
 #include "live_layout.hpp"
 #include "fg_ahead.hpp"   // PK10 records into its list
@@ -9544,6 +9545,8 @@ namespace
         unsigned long long ahead_n = 0ull, ahead_not = 0ull;
         mgpu::ahead::tally ahead_t;        // PK13
         bool ahead_check = false, ahead_trust = false;
+        unsigned long long unpacked_f = 0ull;   // PK14: the frame the textures of its parity hold already, before its own list runs
+        unsigned ahead_stale = 0u;              // PK14: pictures shown ahead that were not the frame they were meant to be
         bool ahead_said = false;
         bool send_first = false;           // PK8 (SubmitEarly=1): the evaluate is submitted before frame generation is recorded
         bool lanes_on = false;             // PK5: the depth region holds depth and vectors packed together (both halves are up)
@@ -12123,6 +12126,7 @@ namespace {
         if (s.ds_heap != nullptr) { s.ds_heap->Release(); s.ds_heap = nullptr; }
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
+        mgpu::unpackfirst::release();   // PK14: before what its lists use
         mgpu::pack::dec_release();   // PK1: same point, same reason
         mgpu::lanes::dec_release();  // PK5: same point, same reason
         mgpu::lanedump::release();   // PK4: same point, same reason
@@ -21924,6 +21928,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.ahead_on = ini_read_sr_int("ShowAhead", 0, 0, 1) == 1;   // PK10
         s.ahead_n = s.ahead_not = 0ull; s.ahead_said = false;
         s.ahead_t = mgpu::ahead::tally{};   // PK13
+        s.unpacked_f = 0ull; s.ahead_stale = 0u;   // PK14
         s.ahead_check = s.ahead_on && ini_read_sr_int("AheadCheck", 0, 0, 1) == 1; s.ahead_trust = s.ahead_check && ini_read_sr_int("AheadTrust", 0, 0, 1) == 1;
         mgpu::ahead::check(s.ahead_check, s.ahead_trust);
         if (s.ahead_check) mgpu::diag::info(s.ahead_trust ? "[MGPU][PK13] AheadCheck=1, AheadTrust=1: every picture shown ahead is compared with what the model then made of it, and where the moved change keeps missing less of it is used."
@@ -24945,6 +24950,14 @@ static void pk13_read(stream_state &s)
 {
     mgpu::ahead::match m;
     if (!s.ahead_check || !mgpu::ahead::collect(&mgpu::fgahead::done, m)) return;
+    // PK14: the picture shown ahead and the one the model was given have to be the same frame, and then they are the same to the last
+    // bit. At rest an older one looks alike, in motion it cannot.
+    if (m.stale > 0.002f && ++s.ahead_stale == 30u)
+    {
+        s.ahead_on = false;
+        mgpu::diag::error("[MGPU][PK14] pictures shown ahead were not the frame they were meant to be: ShowAhead is off for this run, frames are shown after their own evaluate.");
+        return;
+    }
     auto mille = [](float v) { return (unsigned)(v * 1000.0f + 0.5f); };
     if (m.change >= 0.002f) mgpu::live::mark(mgpu::live::MATCHED, m.frame, mille(m.shown) | mille(m.plain) << 16);
     if (!s.ahead_t.add(m)) return;
@@ -24978,6 +24991,7 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     };
     if (npass != 1u) return no("it needs one pass (Passes=1)");
     if (!use_cq || s.cqf == nullptr || s.tex_in_rest != D3D12_RESOURCE_STATE_COMMON) return no("it needs the copy queue");
+    if ((s.pack_on || s.lanes_on) && s.unpacked_f != f) return no(nullptr);     // PK14: its textures still hold an older frame
     if (!mgpu::fg::can_carry()) return no(nullptr);                             // frame generation has not started yet
     if (!(el >= 1.0f) || el > 4.0f) return no(nullptr);                         // a cut or a stall: the change is too old
     mgpu::ahead::kit k{};
@@ -25868,7 +25882,9 @@ void stream_poll()
                 }
                 // PK1: tex_in rests in COMMON (the copy queue is on) and no copy has touched it: the unpacker writes it and
                 // leaves it where the barrier below would.
-                if (s.pack_on) mgpu::pack::dec_record(s.nl, ii, s.tex_in[ii], f, (unsigned long long)s.ts_freq);
+                // PK14: a frame that is shown ahead has to be unpacked before that list runs, and this one runs behind it.
+                ID3D12GraphicsCommandList *const first = s.ahead_on && use_cq && s.cqf != nullptr && (s.pack_on || s.lanes_on) ? mgpu::unpackfirst::begin(s.nq) : nullptr;
+                if (s.pack_on) mgpu::pack::dec_record(first != nullptr ? first : s.nl, ii, s.tex_in[ii], f, (unsigned long long)s.ts_freq);
                 // THE BEFORE-STATE, AND WHY IT IS NOT ONE CONSTANT.
                 //   use_cq        : COMMON. The copy queue's submission decayed
                 //                   it there; see stream_cq_submit.
@@ -25904,7 +25920,23 @@ void stream_poll()
                     if (depth_here || lane_mv)
                     {
                         if (!use_cq) { mgpu::lanes::dec_copy(s.nl, ii, s.nxfer, slot_off, true); s.depth_unpacks += depth_here ? 1u : 0u; s.mvec_unpacks += lane_mv ? 1u : 0u; }
-                        mgpu::lanes::dec_record(s.nl, ii, depth_here ? s.tex_depth[ii] : nullptr, lane_mv ? s.tex_mvec_r[ii] : nullptr, f, (unsigned long long)s.ts_freq);
+                        mgpu::lanes::dec_record(first != nullptr ? first : s.nl, ii, depth_here ? s.tex_depth[ii] : nullptr, lane_mv ? s.tex_mvec_r[ii] : nullptr, f, (unsigned long long)s.ts_freq);
+                    }
+                }
+                if (first != nullptr)
+                {   // PK14: left as the copy queue leaves what it writes, which is what the list of ShowAhead and this one expect
+                    const D3D12_RESOURCE_STATES C = D3D12_RESOURCE_STATE_COMMON, R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    ID3D12Resource *const t[3] = { s.pack_on ? s.tex_in[ii] : nullptr, s.lanes_on && depth_here ? s.tex_depth[ii] : nullptr, s.lanes_on && lane_mv ? s.tex_mvec_r[ii] : nullptr };
+                    for (ID3D12Resource *r : t) if (r != nullptr) barrier(first, r, R, C);
+                    if (mgpu::unpackfirst::submit(s.cqf, f))
+                    {
+                        s.unpacked_f = f;
+                        for (ID3D12Resource *r : t) if (r != nullptr) barrier(s.nl, r, C, R);
+                    }
+                    else
+                    {   // it never ran: here, as without ShowAhead
+                        if (s.pack_on) mgpu::pack::dec_record(s.nl, ii, s.tex_in[ii], f, (unsigned long long)s.ts_freq);
+                        if (s.lanes_on && (depth_here || lane_mv)) mgpu::lanes::dec_record(s.nl, ii, t[1], t[2], f, (unsigned long long)s.ts_freq);
                     }
                 }
                 // R244. Read last frame's probe (its fence wait has passed), then

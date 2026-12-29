@@ -27,7 +27,7 @@ ID3D12Resource *g_used = nullptr, *g_trust = nullptr, *g_tiles = nullptr;   // r
 const unsigned BACK = 4u;
 ID3D12Resource *g_back[BACK] = {};
 struct ticket { unsigned long long frame = 0ull, value = 0ull; bool open = false; } g_ticket[BACK];
-struct tile { float same, size, off, offAll, change, n; };
+struct tile { float same, size, off, offAll, change, n, stale, pad; };
 unsigned g_tw = 0, g_th = 0, g_turn = 0, g_slot = BACK;            // g_slot: the read-back this record() wrote to, BACK = none
 unsigned long long g_for = 0ull, g_for_evals = 0ull, g_last_evals = 0ull;   // the frame in g_moved, and the pass's count when it was made
 bool g_want_check = false, g_want_trust = false, g_checking = false, g_map = false;
@@ -92,15 +92,16 @@ bool collect(bool (*done)(unsigned long long), match &m)
     g_ticket[best].open = false;
     const tile *t = nullptr; const D3D12_RANGE rd{ 0, (SIZE_T)g_tw * g_th * sizeof(tile) }, none{ 0, 0 };
     if (FAILED(g_back[best]->Map(0, &rd, (void **)&t)) || t == nullptr) return false;
-    double off = 0.0, all = 0.0, ch = 0.0, n = 0.0; unsigned poor = 0u, counted = 0u;
+    double off = 0.0, all = 0.0, ch = 0.0, n = 0.0, st = 0.0; unsigned poor = 0u, counted = 0u;
     for (unsigned i = 0; i < g_tw * g_th; ++i)
     {
-        off += t[i].off; all += t[i].offAll; ch += t[i].change; n += t[i].n;
+        off += t[i].off; all += t[i].offAll; ch += t[i].change; n += t[i].n; st += t[i].stale;
         if (t[i].change > 0.004f * t[i].n) { ++counted; if (t[i].off > 0.5f * t[i].change) ++poor; }
     }
     g_back[best]->Unmap(0, &none);
     auto share = [&](double e) { const double s = ch > 0.0 ? 1.0 - e / ch : 0.0; return (float)(s < 0.0 ? 0.0 : s); };
     m.frame = g_ticket[best].frame; m.shown = share(off); m.plain = share(all); m.change = n > 0.0 ? (float)(ch / n) : 0.0f; m.poor = counted != 0u ? (float)poor / (float)counted : 0.0f;
+    m.stale = n > 0.0 ? (float)(st / n) : 0.0f;
     return m.change == m.change;
 }
 
@@ -198,14 +199,14 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
     {
         unsigned back = BACK;                                    // none free: the map learns all the same, only the numbers are not read
         for (unsigned i = 0; i < BACK && back == BACK; ++i) if (!g_ticket[(g_turn + i) % BACK].open) back = (g_turn + i) % BACK;
-        srv(parity, CHECK + 0u, k.before, k.view); srv(parity, CHECK + 1u, k.after, k.view); srv(parity, CHECK + 2u, g_moved, k.view); srv(parity, CHECK + 3u, g_used, DXGI_FORMAT_R8_UNORM); srv(parity, CHECK + 4u, g_used, DXGI_FORMAT_R8_UNORM);
+        srv(parity, CHECK + 0u, k.before, k.view); srv(parity, CHECK + 1u, k.after, k.view); srv(parity, CHECK + 2u, g_moved, k.view); srv(parity, CHECK + 3u, g_used, DXGI_FORMAT_R8_UNORM); srv(parity, CHECK + 4u, g_now, k.view);
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; d.Buffer.NumElements = g_tw * g_th; d.Buffer.StructureByteStride = sizeof(tile); g_dev->CreateUnorderedAccessView(g_tiles, nullptr, &d, cpu(parity, CHECK + 5u));
         uav(parity, CHECK + 6u, g_trust, DXGI_FORMAT_R8_UNORM); uav(parity, CHECK + 7u, g_trust, DXGI_FORMAT_R8_UNORM);
-        m.add(k.before, k.before_state, R); m.add(k.after, k.after_state, R); m.add(g_moved, U, R); m.add(g_used, U, R); m.go(cl);
+        m.add(k.before, k.before_state, R); m.add(k.after, k.after_state, R); m.add(g_moved, U, R); m.add(g_used, U, R); m.go(cl); m.add(g_now, U, R); m.go(cl);
         c.a[0] = k.ww; c.a[1] = k.wh; c.a[2] = g_tw; c.a[3] = g_th; c.f[0] = 0.6f; c.f[1] = 0.25f; c.b = g_turn & 3u;
         cl->SetComputeRootSignature(g_rs2); cl->SetPipelineState(g_checker); cl->SetComputeRoot32BitConstants(0, 10, &c, 0); cl->SetComputeRootDescriptorTable(1, gpu(parity, CHECK));
         cl->Dispatch(g_tw, g_th, 1u);
-        m.add(k.before, R, k.before_state); m.add(k.after, R, k.after_state); m.add(g_moved, R, U); m.add(g_used, R, U); m.go(cl);
+        m.add(k.before, R, k.before_state); m.add(k.after, R, k.after_state); m.add(g_moved, R, U); m.add(g_used, R, U); m.go(cl); m.add(g_now, R, U); m.go(cl);
         if (back < BACK)
         {
             m.add(g_tiles, U, D3D12_RESOURCE_STATE_COPY_SOURCE); m.go(cl);
