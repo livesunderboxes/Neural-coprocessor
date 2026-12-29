@@ -11,7 +11,7 @@
 #include <vector>
 using mgpu::autocap::controller;
 
-struct scene { const char *name; std::function<double(double)> cpu, gpu, nr; double copy, link, noise; std::function<bool(double)> neural_on; };
+struct scene { const char *name; std::function<double(double)> cpu, gpu, nr; double copy, link, noise; std::function<bool(double)> neural_on; std::function<double(double)> turn = [](double) { return 0.8; }; };   // turn: how long the bridge needs to pick up a frame that is waiting
 struct result { double game, neural, missed, delay, p95, gap_sd, idle; };
 
 // The neural card as gpu1_context runs it: one copy queue, one evaluate at a time. A copy started before its frame's turn
@@ -64,7 +64,7 @@ static result run(const scene &sc, int mode, double cap, double seconds, unsigne
             if (p)
             {
                 if (taken && t > 2000.0) passed += p - taken - 1;
-                const double sub = t + 0.8, w = jit(sc.nr(t), sc.noise * 0.6);
+                const double sub = t + sc.turn(t), w = jit(sc.nr(t), sc.noise * 0.6);
                 if (!copied) cq_free = std::max(cq_free, sub) + sc.copy;
                 const double wait = std::max(0.0, cq_free - sub);
                 taken = nf = p; nbusy = true; looked = false; n_end = sub + wait + w;
@@ -107,6 +107,14 @@ int main()
         check(n >= 22 && a[1].neural > a[0].neural * 1.08 && a[1].missed < 1.0 && a[1].delay < a[0].delay + 3.0, "starting the copy on arrival brings nothing");
         both("the same, the game's card is the limit", slow, a);
         check(a[1].neural > a[0].neural * 0.99 && a[1].delay < a[0].delay + 1.0, "starting the copy on arrival costs something when the game's card is the limit");
+    }
+    {   // 2026-12-29 13:09, 3840x1600: the bridge was slow to pick frames up while the level was still loading. The controller took those
+        // 12 ms for the card's own, let every later frame go that much too late - and a frame that comes late says nothing about the
+        // card, so the number stayed for the whole session: 44 - 47 fps with the neural card half idle.
+        ARRIVAL = true; const scene slow_start = { "", k(5), wave(14, .08), k(11), 2.5, 1.1, .08, on, [](double t) { return t < 1500.0 ? 25.0 : 0.8; } }; scene clean = slow_start; clean.turn = k(0.8);
+        result a{}, b{}; for (unsigned s = 0; s < 12; ++s) { const result x = run(slow_start, 2, 0, 60.0, 200 + s), y = run(clean, 2, 0, 60.0, 200 + s); a.neural += x.neural / 12; a.delay += x.delay / 12; b.neural += y.neural / 12; b.delay += y.delay / 12; }
+        printf("a slow first second and a half: %.1f fps, delay %.1f ms | without it: %.1f fps, %.1f ms\n", a.neural, a.delay, b.neural, b.delay);
+        check(a.neural > b.neural * 0.98, "a slow start holds the game back for the rest of the session");
     }
     const scene S[] = {
         { "5120x2160, last night", k(6), wave(22, .08), k(17), 9.4, 3.6, .08, on },

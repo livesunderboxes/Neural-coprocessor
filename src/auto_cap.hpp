@@ -30,6 +30,7 @@ struct controller
 {
     static const unsigned N = 64u;
     static const unsigned WARM = 12u;        // samples of each kind before it holds anything back
+    static constexpr double TURN_MAX = 4.0;  // ms
 
     // estimates, ms
     double lead = 0.0, work = 0.0, turn = 1.0, copy = 0.0, miss = 1.0;   // miss: how far off `lead` usually is
@@ -67,12 +68,12 @@ struct controller
     void began(unsigned long long f, double t, double copy_ms)
     {
         if (copy_ms > 0.0 && copy_ms < 50.0) copy = (copy == 0.0) ? copy_ms : copy + 0.1 * (copy_ms - copy);
-        // only when a frame was waiting is the gap the card's own; otherwise it waited for the game
-        if (ended_at != 0.0 && has(arr, f) && arr[f % N].t <= ended_at)
-        {
-            const double g = t - ended_at;
-            if (g >= 0.0 && g < 30.0) turn += 0.1 * (g - turn);
-        }
+        // Only when a frame was waiting is the gap the card's own; otherwise it waited for the game. That makes this the one estimate
+        // that can shut itself off: too large, it lets every frame come late, and a late frame does not measure it. So a gap
+        // no working card needs (a level loading, a hitch) is not taken in, and while nothing measures it, it goes back to 1.
+        const double g = t - ended_at;
+        if (ended_at != 0.0 && has(arr, f) && arr[f % N].t <= ended_at && g >= 0.0 && g < TURN_MAX) turn += 0.1 * (g - turn);
+        else if (turn > 1.0) turn += 0.05 * (1.0 - turn);
         cur = f; busy = true; began_at = last_event = t;
     }
 
