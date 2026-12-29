@@ -60,6 +60,8 @@
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "ahead.hpp"      // PK10: ShowAhead=1. Off unless set
+#include "live_line.hpp"  // PK11: LiveTrace=1. Off unless set
+#include "live_layout.hpp"
 #include "fg_ahead.hpp"   // PK10 records into its list
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
@@ -20549,6 +20551,8 @@ static void r409_signal_door(void *queue_v)
     {
         s.sig_gsignaled.store(n, std::memory_order_relaxed);   // R275: the drain target
         mgpu::autocap::announced(n, f);   // PK3: inside the gate teardown waits for
+        static unsigned long long told = 0ull;   // PK11: a present that brought no new frame says the same number again
+        if (n != told) { told = n; mgpu::live::mark(mgpu::live::HANDED, n); }
     }
     s.sig_inflight.fetch_sub(1u, std::memory_order_seq_cst);
 }
@@ -21923,6 +21927,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr, lanes_try ? &lg : nullptr, s.mvec2_off);
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
         mgpu::autocap::arm();   // PK3 (FrameCapAuto=1)
+        mgpu::live::arm(ini_read_sr_int("LiveTrace", 0, 0, 1) == 1);   // PK11
         // R300h (T1.16a, Gpu0Timers=1 only): GPU 0 timestamps on the game's device. A failure only turns
         // the measurement off. Read from the key here, not from a module configured later (Dom's T1.16 defect).
         if (SUCCEEDED(h) && mgpu::t119::gpu0_timers()) (void)mgpu::p0t::init(gdev, gq);
@@ -28506,7 +28511,7 @@ void stream_poll()
                     lk.lock();
                     r388_hold.begin();
                 }
-                if (run_nr && wr == WAIT_OBJECT_0) { mgpu::autocap::ended(f); mgpu::lanedump::finished(f); }   // PK3, PK4
+                if (run_nr && wr == WAIT_OBJECT_0) { mgpu::autocap::ended(f); mgpu::lanedump::finished(f); mgpu::live::mark(mgpu::live::DONE, f); }   // PK3, PK4, PK11
                 if (mgpu::t119::perf_active()) mgpu::perf::job_done();   // R300e1
                 if (wr != WAIT_OBJECT_0)
                 {

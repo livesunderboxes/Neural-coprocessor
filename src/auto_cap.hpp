@@ -150,6 +150,8 @@ struct tick_gate
 
     double age(unsigned long long f, double t) const { const born &b = of[f % N]; return f != 0ull && b.f == f ? t - b.t : -1.0; }
 
+    double start(unsigned long long f) const { const born &b = of[f % N]; return f != 0ull && b.f == f ? b.t : -1.0; }
+
     void arrived(unsigned long long f, double t)
     {
         const double l = age(f, t);

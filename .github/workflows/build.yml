@@ -368,8 +368,10 @@ jobs:
           ahead_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_test.cpp /Fe:auto_cap_test.exe || exit /b 1
           auto_cap_test.exe || exit /b 1
-          cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_live_test.cpp src\auto_cap.cpp src\cpu_place.cpp /Fe:auto_cap_live_test.exe /link winmm.lib || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_live_test.cpp src\auto_cap.cpp src\cpu_place.cpp src\live_line.cpp /Fe:auto_cap_live_test.exe /link winmm.lib || exit /b 1
           auto_cap_live_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\live_line_test.cpp src\live_line.cpp /Fe:live_line_test.exe || exit /b 1
+          live_line_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX /I src tests\lane_dump_test.cpp src\lane_dump.cpp /Fe:lane_dump_test.exe /link d3d12.lib dxgi.lib || exit /b 1
           lane_dump_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\cpu_place_test.cpp src\cpu_place.cpp /Fe:cpu_place_test.exe || exit /b 1

@@ -43,6 +43,8 @@
 #include "diag.hpp"
 #include "gpu1_context.hpp"
 #include "fg_gpu1.hpp"   // R341
+#include "live_line.hpp" // PK11
+#include "live_layout.hpp"
 #include "panel_simple.hpp"   // the simple-panel hotkey below
 #include "startup_trace.hpp"   // R313
 #include "worker.hpp"
@@ -1476,6 +1478,7 @@ namespace
                     // the ordered teardown.
                     break;
                 }
+                if (!r341_paced) mgpu::live::mark(mgpu::live::SHOWN, mgpu::live::finished());   // PK11: one relaxed load without LiveTrace=1
                 // P1.5: cheap, self-disarming, and does nothing at all until a
                 // frame has actually been captured. Placed after the present so
                 // its one expensive poll cannot delay a frame that was ready.

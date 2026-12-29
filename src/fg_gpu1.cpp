@@ -16,6 +16,8 @@
 
 #include "cpu_place.hpp"   // PK8
 #include "auto_cap.hpp"   // PK10: pictured
+#include "live_line.hpp"  // PK11: LiveTrace=1. One relaxed load per call without it
+#include "live_layout.hpp"
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // present_frame, present_override, present_fence_addref, present_last_fence_value
 #include "mgpu_ini_parser.hpp"
@@ -719,6 +721,7 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
         mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
         if (ok) (real ? g_pres_real : g_pres_gen).fetch_add(1ull, std::memory_order_relaxed);
         if (ok && real) note_hold(job.t0);   // PK2
+        if (ok) mgpu::live::mark(real ? mgpu::live::SHOWN : mgpu::live::SHOWN_BETWEEN, job.frame, real ? (job.ready != 0ull ? 1u : 0u) : j);   // PK11
         const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
         return ok;
     };
@@ -888,6 +891,7 @@ bool r399_ahead_job(const job_t &job, UINT64 &fv)
         mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
         if (!ok) return false;
         g_ah_shown.fetch_add(1ull, std::memory_order_relaxed);
+        mgpu::live::mark(mgpu::live::SHOWN_BETWEEN, job.frame, i);   // PK11
         g_pres_gen.fetch_add(1ull, std::memory_order_relaxed);
         const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
     }
@@ -918,6 +922,7 @@ void thread_main()
             }
             QueryPerformanceCounter(&job.t0);
             mgpu::autocap::pictured(job.frame);
+            mgpu::live::mark(mgpu::live::AHEAD, job.frame);   // PK11
         }
         if (job.fwd_n != 0u)
         {   // R396 (FrameGen=5): the set is the SOURCE of this pair's frames; its own neural frame was shown at its hand-over
@@ -947,7 +952,7 @@ void thread_main()
             mgpu::gpu1::present_override(job.set->gen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
             mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
-            if (ok) g_pres_gen.fetch_add(1ull, std::memory_order_relaxed);
+            if (ok) { g_pres_gen.fetch_add(1ull, std::memory_order_relaxed); mgpu::live::mark(mgpu::live::SHOWN_BETWEEN, job.frame); }   // PK11
             const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
             double r400_real_at = r400_gen_at + job.half_ms;   // the landed rule (r400_gen_at is 0 unless FGGameClock=2 moved it)
             if (r400_gc != 0)
@@ -966,6 +971,7 @@ void thread_main()
             ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
             mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
             if (ok) { g_pres_real.fetch_add(1ull, std::memory_order_relaxed); note_hold(job.t0); }   // PK2
+            if (ok) mgpu::live::mark(mgpu::live::SHOWN, job.frame, job.ready != 0ull ? 1u : 0u);   // PK11
             const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
         }
         }                                              // ---- end of the 0.5.1 schedule ----

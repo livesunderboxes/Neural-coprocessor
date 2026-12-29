@@ -4,6 +4,8 @@
 #include <d3d12.h>
 
 #include "auto_cap.hpp"
+#include "live_line.hpp"   // PK11
+#include "live_layout.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -150,6 +152,7 @@ void announced(unsigned long long f, ID3D12Fence *produced)
     {
         std::lock_guard<std::mutex> lk(g_m);
         g_t.announced(f, id);
+        if (const double b = g_t.start(f); b > 0.0) mgpu::live::mark_at(mgpu::live::STARTED, f, b);   // PK11
     }
     else if (g_tk_on) { std::lock_guard<std::mutex> lk(g_m); g_t.row = 0u; g_t.F = f; }
 }
