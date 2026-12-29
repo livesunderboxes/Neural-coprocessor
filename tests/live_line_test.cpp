@@ -24,7 +24,7 @@ int main()
     CHECK(p != nullptr); if (p == nullptr) return 1;
     CHECK(p->magic == live::MAGIC && p->version == 1u && p->cap == live::CAP && p->pid == GetCurrentProcessId() && p->hz > 0);
 
-    const unsigned EACH = 100000u; const unsigned WRITERS = 4u;
+    static constexpr unsigned EACH = 100000u; static constexpr unsigned WRITERS = 4u;
     std::vector<unsigned long long> next(WRITERS, 1ull);
     unsigned long long at = 0ull, read = 0ull, lost = 0ull, torn = 0ull; std::atomic<bool> ended{false};
     std::thread reader([&] {
