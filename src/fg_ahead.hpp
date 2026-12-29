@@ -50,6 +50,8 @@ void cancel();
 
 // True once the list submit() returned `value` for has run.
 bool done(unsigned long long value);
+// PK10. The pacing thread only: the same, waited for, at most `ms`.
+bool wait(unsigned long long value, unsigned ms);
 
 void summary(char *out, size_t n);
 void release();

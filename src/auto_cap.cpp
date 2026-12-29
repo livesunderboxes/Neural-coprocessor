@@ -37,6 +37,7 @@ double g_wait_sum = 0.0, g_wait_max = 0.0, g_back_sum = 0.0;
 unsigned long long g_n = 0ull, g_held_n = 0ull, g_back_n = 0ull;
 double g_win_t = 0.0;
 double g_tk_sum = 0.0, g_tk_max = 0.0, g_age_sum = 0.0;                      // PK9
+unsigned long long g_pictured = 0ull;                                        // PK10
 unsigned long long g_tk_n = 0ull, g_tk_held = 0ull, g_tk_frames = 0ull, g_age_n = 0ull;
 std::atomic<bool> g_tk_on{false}; unsigned g_tk_said = 0u;
 
@@ -242,6 +243,17 @@ void ended(unsigned long long f)
     const double t = now_ms();
     std::lock_guard<std::mutex> lk(g_m);
     g_c.ended(f, t);
+    if (f == g_pictured) return;                                // PK10: it was on its way to the screen long before
+    const double age = g_t.age(f, t);
+    if (age > 0.0 && age < 500.0) { g_age_sum += age; ++g_age_n; }
+}
+
+void pictured(unsigned long long f)
+{
+    if (!g_on.load(std::memory_order_relaxed)) return;
+    const double t = now_ms();
+    std::lock_guard<std::mutex> lk(g_m);
+    g_pictured = f;
     const double age = g_t.age(f, t);
     if (age > 0.0 && age < 500.0) { g_age_sum += age; ++g_age_n; }
 }

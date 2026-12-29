@@ -87,6 +87,7 @@
 #include <d3d12.h>
 
 struct NVSDK_NGX_Parameter;
+namespace mgpu::ahead { struct kit; }   // PK10 (ahead.hpp)
 
 namespace mgpu::residual
 {
@@ -150,4 +151,8 @@ void release();
 // recreates that pass's feature at the new extent. `line` receives the one log line to print (info on success,
 // warn on refusal). Returns false and leaves the pass as it was when the switch is refused.
 bool set_pass_live(unsigned pi, bool on, char *line, size_t cap);
+
+// PK10 (ShowAhead=1): what ahead.cpp needs to lay the last finished change over a newer frame. False when pass `pi` does not carry
+// the residual, or its evaluate before the one recorded last did not succeed. Everything in it is borrowed.
+bool kit_of(unsigned pi, mgpu::ahead::kit &k);
 }

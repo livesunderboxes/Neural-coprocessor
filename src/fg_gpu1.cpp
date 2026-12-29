@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "cpu_place.hpp"   // PK8
+#include "auto_cap.hpp"   // PK10: pictured
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // present_frame, present_override, present_fence_addref, present_last_fence_value
 #include "mgpu_ini_parser.hpp"
@@ -57,6 +58,7 @@ struct set_t
     unsigned long long frame = 0ull;  // NR frame the set holds (0 = none)
     bool has_gen = false;
     bool handed = false;              // handoff() took it (once per recorded frame)
+    unsigned long long ready = 0ull;  // PK10: fg_ahead's fence value of the list that makes its pictures (0 = they are made when it is handed over)
     UINT64 fence = 0ull;              // present fence value after its last present (0 = never presented)
     std::atomic<bool> busy{false};    // handed to the pacing thread, not yet retired
     // R396 (FrameGen=5 only)
@@ -194,7 +196,8 @@ struct job_t { set_t *set = nullptr; bool gen = false; float r = 0, g = 0, b = 0
                // R396 (FrameGen=5): fwd_n != 0 = this job pushes set->real forward fwd_n times; nothing above is read
                unsigned fwd_n = 0u; mgpu::fgfwd::pair fwd{};
                // R399 (FGAhead): in-between frames to show AFTER this job's neural frame (0 = none; never with the key absent)
-               unsigned ahead = 0u; };
+               unsigned ahead = 0u;
+               unsigned long long ready = 0ull, frame = 0ull; };   // PK10: wait for this before anything is shown
 std::mutex g_mx;
 std::condition_variable g_cv;
 std::thread *g_thread = nullptr;
@@ -905,6 +908,17 @@ void thread_main()
         }
         bool ok = true;
         UINT64 fv = 0ull;
+        if (job.ready != 0ull)
+        {   // PK10: the pictures are being made; the pair begins when they exist
+            if (!mgpu::fgahead::wait(job.ready, 200u))
+            {
+                job.set->busy.store(false, std::memory_order_release);
+                g_dropped.fetch_add(1ull);
+                continue;
+            }
+            QueryPerformanceCounter(&job.t0);
+            mgpu::autocap::pictured(job.frame);
+        }
         if (job.fwd_n != 0u)
         {   // R396 (FrameGen=5): the set is the SOURCE of this pair's frames; its own neural frame was shown at its hand-over
             ok = r396_forward_job(job, fv);
@@ -1221,7 +1235,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
     cl->CopyResource(st.real, nr_final);
     transition(cl, st.real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transition(cl, nr_final, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    st.frame = f; st.has_gen = false; st.handed = false; st.gen_n = 0u; st.el = mv_el;
+    st.frame = f; st.has_gen = false; st.handed = false; st.ready = 0ull; st.gen_n = 0u; st.el = mv_el;
     st.fill = false; st.fill_n = 0u;   // R391
     st.phase = 0.0f;                   // R401
 
@@ -1457,7 +1471,7 @@ bool handoff(float r, float g, float b)
     // frame is this module's: a frame record() skipped is dropped here (counted), never presented
     // by the bridge thread beside the pacing thread (present_frame has one caller at a time).
     const bool started = (g_thread != nullptr);
-    if (st.frame == 0ull || st.handed) { if (started) g_dropped.fetch_add(1ull); return started; }
+    if (st.frame == 0ull || st.handed) { if (started && st.ready == 0ull) g_dropped.fetch_add(1ull); return started; }   // PK10: handed over already is not dropped
     st.handed = true;
     LARGE_INTEGER now{}, fq{};
     QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
@@ -1472,6 +1486,7 @@ bool handoff(float r, float g, float b)
     job_t job; job.set = &st; job.gen = st.has_gen; job.r = r; job.g = g; job.b = b; job.t0 = now;
     g_fwd_rgb[0] = r; g_fwd_rgb[1] = g; g_fwd_rgb[2] = b;   // R396: plain stores; read only by forward_take on this thread
     job.half_ms = (g_ema_ms > 0.0) ? g_ema_ms * 0.5 : 8.0;
+    job.ready = st.ready; job.frame = st.frame;   // PK10
     job.ahead = st.seated ? st.ah_plan : 0u;   // R399 (FGAhead): 0 with the key absent
     if (st.phase > 0.0f && st.phase < 1.0f)    // R401 (FGPhase): the neural frame waits the REST of the interval behind its in-between frame
         job.half_ms = ((g_ema_ms > 0.0) ? g_ema_ms : 16.0) * (double)(1.0f - st.phase);
@@ -1915,6 +1930,28 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
     a.ah_value = (UINT64)v;
     a.ah_n.store(made, std::memory_order_release);
     ++g_ah_pairs; g_ah_made += made; g_made += made;
+}
+
+// PK10 (ShowAhead=1). See the header.
+bool can_carry()
+{
+    return on() && g_up && g_thread != nullptr && (g_gen == 3 || g_gen == 4) && g_ahead.load(std::memory_order_relaxed) == 0
+        && !g_thread_failed.load(std::memory_order_acquire);
+}
+
+void vector_unit(float &x, float &y)
+{
+    const float mw = (float)(g_i.mvec_w != 0u ? g_i.mvec_w : g_i.w), mh = (float)(g_i.mvec_h != 0u ? g_i.mvec_h : g_i.h);
+    const float sgn = g_invert ? -1.0f : 1.0f;
+    x = sgn * r397_scale_x() / mw; y = sgn * r397_scale_y() / mh;
+}
+
+bool carried(unsigned long long value, unsigned long long f)
+{
+    set_t &st = g_set[(g_k + SETS - 1u) % SETS];
+    if (value == 0ull || st.frame != f || st.handed) return false;   // record() skipped it: the picture stays, as for any skipped frame
+    st.ready = value;
+    return handoff(g_fwd_rgb[0], g_fwd_rgb[1], g_fwd_rgb[2]);
 }
 
 // R392: the panel's live switches (any thread; atomics only). what: 0 FGMvUnit, 1 FGSkipCarry, 2 FGLimit, 3 FGFill,

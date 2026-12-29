@@ -1,0 +1,63 @@
+#pragma once
+
+// PK10: the one kernel of ahead.cpp. See ahead.hpp.
+namespace mgpu::ahead
+{
+inline const char kMove[] = R"(
+cbuffer C : register(b0) { uint gW; uint gH; uint gMw; uint gMh; float gUx; float gUy; uint gHasMv; uint gPad0; uint gPad1; uint gPad2; };
+Texture2D<float4>   gBefore : register(t0);
+Texture2D<float4>   gAfter  : register(t1);
+Texture2D<float4>   gNow    : register(t2);
+Texture2D<float2>   gMv     : register(t3);
+RWTexture2D<float4> gOut    : register(u0);
+SamplerState        gLinear : register(s0);
+
+float unlike(float3 a, float3 b) { float3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
+
+static const float2 RING[12] = { float2(3, 0), float2(-3, 0), float2(0, 3), float2(0, -3),
+                                 float2(7, 7), float2(-7, 7), float2(7, -7), float2(-7, -7),
+                                 float2(26, 0), float2(-26, 0), float2(0, 26), float2(0, -26) };
+
+[numthreads(8, 8, 1)]
+void CS_Move(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= gW || id.y >= gH) return;
+    const float2 size = float2(gW, gH), uv = (float2(id.xy) + 0.5) / size;
+    const float3 now = gNow.Load(int3(id.xy, 0)).rgb;
+    float2 at = uv;
+    if (gHasMv != 0)
+    {
+        const int2 m = min(int2(uv * float2(gMw, gMh)), int2(gMw, gMh) - 1);
+        const float2 v = gMv.Load(int3(m, 0));
+        at = uv + v * float2(gUx, gUy);
+        if (any(at != at)) at = uv;                      // not a number
+    }
+    float3 was = gBefore.SampleLevel(gLinear, at, 0).rgb;
+    float far = unlike(was, now);
+    // what does not move with the world - the map, a line of text - is where it was
+    const float3 still = gBefore.SampleLevel(gLinear, uv, 0).rgb;
+    const float farStill = unlike(still, now);
+    if (farStill + 0.02 < far) { at = uv; was = still; far = farStill; }
+    float3 change = gAfter.SampleLevel(gLinear, at, 0).rgb - was;
+    {   // the same surface in another light: a flash, a shadow passing. Its change grows and shrinks with it.
+        const float k = (dot(now, 1.0) + 0.03) / (dot(was, 1.0) + 0.03);
+        const float lit = unlike(was * k, now) + 0.03;
+        if (k > 0.5 && k < 2.0 && lit < far) { far = lit; change *= k; }
+    }
+    if (far > 0.05)
+    {   // something else was there: what do the places close by say that look like this one?
+        float3 sum = 0; float all = 0;
+        [loop] for (uint i = 0; i < 12; ++i)
+        {
+            const float2 q = at + RING[i] / size;
+            const float3 b = gBefore.SampleLevel(gLinear, q, 0).rgb;
+            const float d = unlike(b, now) / 0.06, w = exp2(-d * d);
+            sum += w * (gAfter.SampleLevel(gLinear, q, 0).rgb - b); all += w;
+        }
+        const float3 near = sum / max(all, 1e-4) * saturate(all * 1.5);
+        change = lerp(change, near, smoothstep(0.05, 0.13, far));
+    }
+    gOut[id.xy] = float4(saturate(now + change), 1.0);
+}
+)";
+}

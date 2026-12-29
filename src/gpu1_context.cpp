@@ -59,6 +59,8 @@
 #include "producer_gpu_timers.hpp"   // R300h (Dom, T1.16)
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
+#include "ahead.hpp"      // PK10: ShowAhead=1. Off unless set
+#include "fg_ahead.hpp"   // PK10 records into its list
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "cpu_place.hpp"   // PK8
@@ -9536,6 +9538,9 @@ namespace
         UINT64 payload_bytes = 0, slot_bytes = 0;
         bool pk_check_off = false;         // PK3: MVecCheck=0, read at the arm
         bool pack_on = false;              // PK1: the colour region holds a packed picture (both halves are up)
+        bool ahead_on = false;             // PK10 (ShowAhead=1): a frame is shown before its own evaluate (ahead.hpp)
+        unsigned long long ahead_n = 0ull, ahead_not = 0ull;
+        bool ahead_said = false;
         bool send_first = false;           // PK8 (SubmitEarly=1): the evaluate is submitted before frame generation is recorded
         bool lanes_on = false;             // PK5: the depth region holds depth and vectors packed together (both halves are up)
         UINT width = 0, height = 0;
@@ -12154,6 +12159,7 @@ namespace {
         if (s.sr_expose != nullptr) { s.sr_expose->Release(); s.sr_expose = nullptr; }
         s.nr_final = nullptr;   // borrowed; released with tex_out / tex_pong
         mgpu::fg::release();   // R341: stops the pacing thread and drains its presents before the textures go
+        mgpu::ahead::release();   // PK10: its last list was waited for in there
         if (s.nr_read != nullptr) { s.nr_read->Release(); s.nr_read = nullptr; }
         if (s.sc_read != nullptr) { s.sc_read->Release(); s.sc_read = nullptr; }   // R338
         free(s.sc_prev); s.sc_prev = nullptr;
@@ -21909,6 +21915,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
         }
         s.pk_check_off = ini_read_sr_int("MVecCheck", 1, 0, 1) == 0;   // PK3
+        s.ahead_on = ini_read_sr_int("ShowAhead", 0, 0, 1) == 1;   // PK10
+        s.ahead_n = s.ahead_not = 0ull; s.ahead_said = false;
+        if (s.ahead_on) mgpu::diag::info("[MGPU][PK10] ShowAhead=1: each frame is shown with the model's last change moved onto it, before its own evaluate runs.");
         s.send_first = ini_read_sr_int("SubmitEarly", 0, 0, 1) == 1;   // PK8
         if (s.send_first) mgpu::diag::info("[MGPU][PK8] SubmitEarly=1: the evaluate goes to the neural card as soon as it is recorded; frame generation is recorded while it runs.");
         if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr, lanes_try ? &lg : nullptr, s.mvec2_off);
@@ -24917,6 +24926,65 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 snprintf(re + w, sizeof re - (size_t)w, ". At 5+ the slot's tag has moved on; at 6+ its bytes are being rewritten.");
             mgpu::diag::info(re);
         }
+}
+
+// PK10 (ShowAhead=1; ahead.hpp). Frame f has been picked up and its evaluate recorded into s.nl, which has not been submitted. A list in
+// front of it makes f's picture from the change the evaluate before it left behind, and the in-between frame from that, and hands
+// the pair to the pacing thread. False: nothing was submitted and the frame goes the usual way.
+static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsigned ii, bool mvec_here, bool depth_here, float el, unsigned long long f)
+{
+    auto no = [&s](const char *why) -> bool
+    {
+        ++s.ahead_not;
+        if (why != nullptr && !s.ahead_said)
+        {
+            s.ahead_said = true;
+            char l[320];
+            snprintf(l, sizeof l, "[MGPU][PK10] ShowAhead=1 cannot run now: %s. Frames are shown after their own evaluate. Said once.", why);
+            mgpu::diag::warn(l);
+        }
+        return false;
+    };
+    if (npass != 1u) return no("it needs one pass (Passes=1)");
+    if (!use_cq || s.cqf == nullptr || s.tex_in_rest != D3D12_RESOURCE_STATE_COMMON) return no("it needs the copy queue");
+    if (!mgpu::fg::can_carry()) return no(nullptr);                             // frame generation has not started yet
+    if (!(el >= 1.0f) || el > 4.0f) return no(nullptr);                         // a cut or a stall: the change is too old
+    mgpu::ahead::kit k{};
+    if (!mgpu::residual::kit_of(0u, k)) return no(s.produced > 600ull ? "the first pass does not run at a reduced size (NRS=1)" : nullptr);
+    char why[240] = {};
+    if (!mgpu::ahead::up() && !mgpu::ahead::create(k, why, sizeof why)) { s.ahead_on = false; return no(why); }
+    if (!mgpu::fgahead::up() && !mgpu::fgahead::create(k.dev, s.nq, why, sizeof why)) { s.ahead_on = false; return no(why); }
+    ID3D12GraphicsCommandList *const cl = mgpu::fgahead::begin();
+    if (cl == nullptr) return no(nullptr);
+    const D3D12_RESOURCE_STATES C = D3D12_RESOURCE_STATE_COMMON, R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    ID3D12Resource *const mv = mvec_here ? s.tex_mvec_r[ii] : nullptr, *const dp = depth_here ? s.tex_depth[ii] : nullptr;
+    // f's textures rest in COMMON after the copy queue; f's own list finds them there again
+    barrier(cl, s.tex_in[ii], C, R);
+    if (mv != nullptr) barrier(cl, mv, C, R);
+    if (dp != nullptr) barrier(cl, dp, C, R);
+    float ux = 0.0f, uy = 0.0f;
+    mgpu::fg::vector_unit(ux, uy);
+    const bool made = mgpu::ahead::record(cl, k, s.tex_in[ii], mv, ux * el, uy * el, ii);
+    if (made) mgpu::fg::record(cl, mgpu::ahead::out(), mv, dp, el, f);
+    if (dp != nullptr) barrier(cl, dp, R, C);
+    if (mv != nullptr) barrier(cl, mv, R, C);
+    barrier(cl, s.tex_in[ii], R, C);
+    if (!made) { mgpu::fgahead::cancel(); return no("the vectors are in a format it does not read"); }
+    const unsigned long long v = mgpu::fgahead::submit(s.cqf, f);
+    (void)mgpu::fg::carried(v, f);                                               // false: record() had no free set, the picture on screen stays
+    if (++s.ahead_n == 1ull)
+    {
+        char l[260];
+        snprintf(l, sizeof l, "[MGPU][PK10] frame %llu is the first one shown ahead of its own evaluate (work %ux%u, picture %ux%u).", f, k.ww, k.wh, k.nw, k.nh);
+        mgpu::diag::info(l);
+    }
+    else if (s.ahead_n % 1200ull == 0ull)
+    {
+        char l[200];
+        snprintf(l, sizeof l, "[MGPU][PK10] ShowAhead: %llu frames shown ahead of their own evaluate, %llu after it.", s.ahead_n, s.ahead_not);
+        mgpu::diag::info(l);
+    }
+    return true;
 }
 
 void stream_poll()
@@ -28251,6 +28319,7 @@ void stream_poll()
                     // the neural card starts now instead of waiting for it. The same queue, so what follows still runs behind it; the
                     // allocator is only reset once the fence after the SECOND submission has passed. States set by a barrier stay;
                     // what decays between submissions (buffers) is not used across this point, and record() sets its own heaps.
+                    const bool pk10 = s.ahead_on && pk10_show_ahead(s, npass, use_cq, ii, mvec_here, depth_here, mv_el_frame, f);   // PK10: shown already
                     if (s.send_first && mgpu::fg::after_neural())
                     {
                         if (SUCCEEDED(s.nl->Close()))
@@ -28265,7 +28334,7 @@ void stream_poll()
                         }
                     }
                     const long long r388_f0 = mgpu::fginstr::lock_t0();   // R388: frame generation's share of this hold
-                    mgpu::fg::record(s.nl, s.nr_final,
+                    if (!pk10) mgpu::fg::record(s.nl, s.nr_final,
                                      mvec_here ? s.tex_mvec_r[ii] : nullptr,
                                      depth_here ? s.tex_depth[ii] : nullptr,
                                      mv_el_frame, f);

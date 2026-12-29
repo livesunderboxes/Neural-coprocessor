@@ -364,6 +364,8 @@ jobs:
           pack_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX /I src tests\lanes_test.cpp src\lanes.cpp src\pack.cpp src\gpu0_stage.cpp /Fe:lanes_test.exe /link d3d12.lib dxgi.lib || exit /b 1
           lanes_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX /I src tests\ahead_test.cpp src\ahead.cpp /Fe:ahead_test.exe /link d3d12.lib dxgi.lib || exit /b 1
+          ahead_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_test.cpp /Fe:auto_cap_test.exe || exit /b 1
           auto_cap_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_live_test.cpp src\auto_cap.cpp src\cpu_place.cpp /Fe:auto_cap_live_test.exe /link winmm.lib || exit /b 1

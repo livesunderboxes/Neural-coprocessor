@@ -94,6 +94,23 @@ bool done(unsigned long long value)
     return value != 0ull && f != nullptr && f->GetCompletedValue() >= (UINT64)value;
 }
 
+bool wait(unsigned long long value, unsigned ms)
+{
+    ID3D12Fence *const f = g_fence;   // released only after the pacing thread was joined (fg_gpu1.cpp, stop / release)
+    if (value == 0ull || f == nullptr) return false;
+    if (f->GetCompletedValue() >= (UINT64)value) return true;
+    thread_local HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (ev == nullptr || FAILED(f->SetEventOnCompletion((UINT64)value, ev))) return false;
+    const ULONGLONG t0 = GetTickCount64();
+    while (f->GetCompletedValue() < (UINT64)value)   // a wake that was meant for an earlier value is waited through
+    {
+        const ULONGLONG gone = GetTickCount64() - t0;
+        if (gone >= ms) return false;
+        (void)WaitForSingleObject(ev, (DWORD)(ms - gone));
+    }
+    return true;
+}
+
 void summary(char *out, size_t n)
 {
     if (out == nullptr || n == 0) return;

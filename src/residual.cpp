@@ -14,6 +14,8 @@
 // original's.
 
 #include "residual.hpp"
+#include "ahead.hpp"                // PK10: kit
+#include "residual_kernels.hpp"     // kHLSL
 #include "residual_pq.hpp"          // PK3
 #include "chain_colour_space.hpp"   // PK3: game_is_pq
 
@@ -33,154 +35,6 @@ namespace mgpu::residual
 {
 namespace
 {
-const char kHLSL[] =
-    "cbuffer C : register(b0)\n"
-    "{\n"
-    "  uint  gNativeWidth;  uint  gNativeHeight;\n"
-    "  uint  gDepthWidth;   uint  gDepthHeight;\n"   // downsample: destination w/h
-    "  float gGain;         float gSharpness;\n"
-    "  uint  gMode;         float gColorStrength;\n"
-    "  uint  gHasDepth;     uint  gPad;\n"
-    "};\n"
-    "Texture2D<float4>   gT0 : register(t0);\n"
-    "Texture2D<float4>   gT1 : register(t1);\n"
-    "Texture2D<float4>   gT2 : register(t2);\n"
-    "Texture2D<float>    gT3 : register(t3);\n"
-    "RWTexture2D<float4> gU0 : register(u0);\n"
-    "SamplerState gLinear : register(s0);\n"
-    "static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);\n"
-    "groupshared float3 s_tile[10][10];\n"
-    "\n"
-    // ---- downsample: anchor (t0, native) -> small_in (u0, work) ----
-    "[numthreads(8, 8, 1)]\n"
-    "void CS_Down(uint3 id : SV_DispatchThreadID)\n"
-    "{\n"
-    "  if (id.x >= gDepthWidth || id.y >= gDepthHeight) return;\n"
-    "  float2 uv = (float2(id.xy) + 0.5) / float2(gDepthWidth, gDepthHeight);\n"
-    "  gU0[id.xy] = gT0.SampleLevel(gLinear, uv, 0);\n"
-    "}\n"
-    "\n"
-    // ---- resolve: anchor (t2) + up(small_out (t1) - small_in (t0)) -> dst (u0) ----
-    "[numthreads(8, 8, 1)]\n"
-    "void CS_Resolve(uint3 id : SV_DispatchThreadID, uint3 tid : SV_GroupThreadID, uint3 gid : SV_GroupID)\n"
-    "{\n"
-    "  int2 baseCoord = int2(gid.xy * 8) - 1;\n"
-    "  int2 maxCoord = int2((int)gNativeWidth - 1, (int)gNativeHeight - 1);\n"
-    "  uint lt = tid.y * 8 + tid.x;\n"
-    "  int2 c0 = clamp(baseCoord + int2((int)(lt % 10), (int)(lt / 10)), int2(0, 0), maxCoord);\n"
-    "  s_tile[lt / 10][lt % 10] = gT2.Load(int3(c0, 0)).rgb;\n"
-    "  if (lt < 36)\n"
-    "  {\n"
-    "    uint i1 = lt + 64;\n"
-    "    int2 c1 = clamp(baseCoord + int2((int)(i1 % 10), (int)(i1 / 10)), int2(0, 0), maxCoord);\n"
-    "    s_tile[i1 / 10][i1 % 10] = gT2.Load(int3(c1, 0)).rgb;\n"
-    "  }\n"
-    "  GroupMemoryBarrierWithGroupSync();\n"
-    "  if (id.x >= gNativeWidth || id.y >= gNativeHeight) return;\n"
-    "  float2 uv = (float2(id.xy) + 0.5) / float2(gNativeWidth, gNativeHeight);\n"
-    "  float3 original = s_tile[tid.y + 1][tid.x + 1];\n"
-    "  float nativeAlpha = gT2.Load(int3(id.xy, 0)).a;\n"
-    "\n"
-    "  if (gMode == 0)\n"
-    "  {\n"
-    "    float3 result = gT1.SampleLevel(gLinear, uv, 0).rgb;\n"
-    "    if (gGain < 0.999) result = lerp(original, result, saturate(gGain));\n"
-    "    if (gSharpness > 0.001)\n"
-    "    {\n"
-    "      float2 px = float2(1.0 / (float)gNativeWidth, 1.0 / (float)gNativeHeight);\n"
-    "      float3 cE = gT1.SampleLevel(gLinear, uv + float2( px.x, 0), 0).rgb;\n"
-    "      float3 cW = gT1.SampleLevel(gLinear, uv + float2(-px.x, 0), 0).rgb;\n"
-    "      float3 cS = gT1.SampleLevel(gLinear, uv + float2(0,  px.y), 0).rgb;\n"
-    "      float3 cN = gT1.SampleLevel(gLinear, uv + float2(0, -px.y), 0).rgb;\n"
-    "      float lE = dot(cE, kLuma), lW = dot(cW, kLuma), lS = dot(cS, kLuma), lN = dot(cN, kLuma);\n"
-    "      float lM = dot(result, kLuma);\n"
-    "      float minL = min(lM, min(min(lE, lW), min(lS, lN)));\n"
-    "      float maxL = max(lM, max(max(lE, lW), max(lS, lN)));\n"
-    "      float range = maxL - minL;\n"
-    "      if (range > 1e-5)\n"
-    "      {\n"
-    "        float3 crossAvg = (cE + cW + cS + cN) * 0.25;\n"
-    "        float3 highFreq = result - crossAvg;\n"
-    "        float adaptiveScale = saturate(1.0 - range / (maxL + 1e-4));\n"
-    "        float w = saturate(gSharpness) * (0.2 + 0.8 * adaptiveScale);\n"
-    "        result = max(result + highFreq * w, 0.0);\n"
-    "      }\n"
-    "    }\n"
-    "    gU0[id.xy] = float4(max(result, 0.0), nativeAlpha);\n"
-    "    return;\n"
-    "  }\n"
-    "\n"
-    "  float3 smallInput  = gT0.SampleLevel(gLinear, uv, 0).rgb;\n"
-    "  float3 smallOutput = gT1.SampleLevel(gLinear, uv, 0).rgb;\n"
-    "  float3 edit = smallOutput - smallInput;\n"
-    "  float editLuma = dot(edit, kLuma);\n"
-    "  float origLuma = dot(max(original, 0.0), kLuma);\n"
-    "  float3 lumaDir = lerp(float3(1.0, 1.0, 1.0), original / (origLuma + 1e-5), saturate(origLuma * 50.0));\n"
-    "  float3 lumaEdit = lumaDir * editLuma;\n"
-    "  lumaEdit = clamp(lumaEdit, -original * 0.95, max(original * 2.5, 2.0));\n"
-    "  float3 controlledEdit = lerp(lumaEdit, edit, saturate(gColorStrength));\n"
-    "\n"
-    // silhouette guard, taps scaled to the depth buffer's own extent
-    "  if (gHasDepth != 0)\n"
-    "  {\n"
-    "    int2 dmax = int2((int)gDepthWidth - 1, (int)gDepthHeight - 1);\n"
-    "    float2 dsc = float2(gDepthWidth, gDepthHeight) / float2(gNativeWidth, gNativeHeight);\n"
-    "    int2 dc = clamp(int2(floor((float2(id.xy) + 0.5) * dsc)), int2(0, 0), dmax);\n"
-    "    float d0 = gT3.Load(int3(dc, 0)).r;\n"
-    "    float dE = gT3.Load(int3(min(dc.x + 1, dmax.x), dc.y, 0)).r;\n"
-    "    float dW = gT3.Load(int3(max(dc.x - 1, 0), dc.y, 0)).r;\n"
-    "    float dS = gT3.Load(int3(dc.x, min(dc.y + 1, dmax.y), 0)).r;\n"
-    "    float dN = gT3.Load(int3(dc.x, max(dc.y - 1, 0), 0)).r;\n"
-    "    float minD = min(d0, min(min(dE, dW), min(dS, dN)));\n"
-    "    float maxD = max(d0, max(max(dE, dW), max(dS, dN)));\n"
-    "    float depthRange = (maxD - minD) / (maxD + 1e-4);\n"
-    "    if (depthRange > 0.02)\n"
-    "    {\n"
-    "      float edgeWeight = saturate(1.0 - (depthRange - 0.02) * 20.0);\n"
-    "      controlledEdit *= lerp(0.25, 1.0, edgeWeight);\n"
-    "    }\n"
-    "  }\n"
-    "\n"
-    "  float3 scaledEdit = controlledEdit * gGain;\n"
-    "  float3 result = max(original + scaledEdit, 0.0);\n"
-    "\n"
-    "  {\n"
-    "    float inLuma  = dot(max(smallInput, 0.0), kLuma);\n"
-    "    float outLuma = dot(max(smallOutput, 0.0), kLuma);\n"
-    "    const float kFloor = 1.0 / 512.0;\n"
-    "    float lumaRatio = (outLuma + kFloor) / (inLuma + kFloor);\n"
-    "    float resLuma = dot(result, kLuma);\n"
-    "    if (resLuma > 1e-5 && inLuma > 1e-5)\n"
-    "    {\n"
-    "      float targetLuma = origLuma * lumaRatio;\n"
-    "      float maxAllowedLuma = max(origLuma * 2.5, targetLuma * 1.5 + 0.1);\n"
-    "      if (resLuma > maxAllowedLuma) result *= (maxAllowedLuma / resLuma);\n"
-    "    }\n"
-    "  }\n"
-    "\n"
-    "  if (gSharpness > 0.001)\n"
-    "  {\n"
-    "    float3 cE = s_tile[tid.y + 1][tid.x + 2];\n"
-    "    float3 cW = s_tile[tid.y + 1][tid.x + 0];\n"
-    "    float3 cS = s_tile[tid.y + 2][tid.x + 1];\n"
-    "    float3 cN = s_tile[tid.y + 0][tid.x + 1];\n"
-    "    float lE = dot(cE, kLuma), lW = dot(cW, kLuma), lS = dot(cS, kLuma), lN = dot(cN, kLuma);\n"
-    "    float lM = dot(max(original, 0.0), kLuma);\n"
-    "    float minL = min(lM, min(min(lE, lW), min(lS, lN)));\n"
-    "    float maxL = max(lM, max(max(lE, lW), max(lS, lN)));\n"
-    "    float range = maxL - minL;\n"
-    "    if (range > 1e-5)\n"
-    "    {\n"
-    "      float3 crossAvg = (cE + cW + cS + cN) * 0.25;\n"
-    "      float3 highFreq = original - crossAvg;\n"
-    "      float adaptiveScale = saturate(1.0 - range / (maxL + 1e-4));\n"
-    "      float w = saturate(gSharpness) * (0.2 + 0.8 * adaptiveScale);\n"
-    "      result = max(result + highFreq * w, 0.0);\n"
-    "    }\n"
-    "  }\n"
-    "  gU0[id.xy] = float4(result, nativeAlpha);\n"
-    "}\n";
-
 typedef HRESULT (WINAPI *pfn_d3dcompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
                                          ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
                                          ID3DBlob **, ID3DBlob **);
@@ -210,6 +64,7 @@ struct pass_set
     bool said_bind = false;
     bool said_depth = false;
     bool from_render = false;
+    bool ok_now = false, ok_was = false;   // PK10: the last evaluate recorded, and the one before it, wrote small_out
 };
 
 std::atomic<bool> g_active{false};   // any pass active (one relaxed load for the callers)
@@ -250,6 +105,7 @@ int  g_pq_said = -1;
 ID3D12DescriptorHeap *g_heap  = nullptr;
 UINT                  g_inc   = 0;
 DXGI_FORMAT           g_fmt   = DXGI_FORMAT_UNKNOWN;
+DXGI_FORMAT           g_raw   = DXGI_FORMAT_UNKNOWN;   // PK10: as the arm was handed it
 
 // one heap, per pass two parities, disjoint slot ranges per dispatch. The root
 // table is 4 SRVs then 1 UAV at offset 4, for both kernels, so each dispatch owns
@@ -805,7 +661,7 @@ bool arm(ID3D12Device *dev, unsigned width, unsigned height, DXGI_FORMAT fmt,
     if (ww > width)  ww = width  & ~1u;
     if (wh > height) wh = height & ~1u;
 
-    g_dev = dev; g_nw = width; g_nh = height; g_fmt = view_format(fmt);
+    g_dev = dev; g_nw = width; g_nh = height; g_fmt = view_format(fmt); g_raw = fmt;
     HRESULT h = S_OK;
     for (unsigned i = 0; i < MAX_SETS && SUCCEEDED(h); ++i)
     {
@@ -1112,6 +968,7 @@ void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NG
     }
     sout_to(cl, ps, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     ++ps.evals;
+    ps.ok_was = ps.ok_now; ps.ok_now = evaluate_ok;   // PK10
 
     if (!ps.said_bind)
     {
@@ -1152,6 +1009,20 @@ void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NG
     p->Set("DLSSNR.OutputSubrectHeight", (unsigned int)rh);
     p->Set("DLSSNR.MVecScaleX", ps.mvx0);
     p->Set("DLSSNR.MVecScaleY", ps.mvy0);
+}
+
+// PK10. Asked while frame B's evaluate has been recorded and not run: the pair still holds what the evaluate before it wrote, in
+// the states every evaluate leaves it in - the tracked ones.
+bool kit_of(unsigned pi, mgpu::ahead::kit &k)
+{
+    const pass_set *ps = live(pi);
+    if (ps == nullptr || !ps->ok_was || ps->evals < 2ull || g_mode != 1u || g_rs == nullptr) return false;
+    k.dev = g_dev; k.rs = g_rs;
+    k.down = g_pq_frame ? g_down_pq : g_down; k.resolve = g_pq_frame ? g_res_pq : g_res;
+    k.before = ps->sin; k.after = ps->sout; k.before_state = ps->sin_state; k.after_state = ps->sout_state;
+    k.ww = ps->ww; k.wh = ps->wh; k.nw = g_nw; k.nh = g_nh; k.raw = g_raw; k.view = g_fmt;
+    k.gain = g_gain; k.sharp = g_sharp; k.color = g_color;
+    return true;
 }
 
 bool nrs_on()

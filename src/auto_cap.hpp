@@ -209,6 +209,7 @@ void announced(unsigned long long f, ID3D12Fence *produced);     // the game's t
 void hold();                                                     // the game's thread, right after: returns when the game may start its next frame
 void began(unsigned long long f, double copy_ms);                // bridge thread: frame f was submitted to the neural card
 void ended(unsigned long long f);                                // bridge thread: and is finished
+void pictured(unsigned long long f);                             // PK10, the pacing thread: its picture was ready before that
 void release();                                                  // where the stream is torn down
 // PK9 (FrameCapTick=1 beside FrameCapAuto=1). Called by tick_hook.cpp on the game's threads, from the game's own Reflex
 // markers. tick() returns when the game may start that step; from the moment twelve frames in a row are matched to their

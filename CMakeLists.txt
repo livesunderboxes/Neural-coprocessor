@@ -62,6 +62,7 @@ add_library(mgpu_bridge SHARED
     src/gpu0_stage.cpp
     src/cpu_place.cpp             # PK8: CpuFirst - our waiting threads on the fast cores (off by default); one read-only line either way
     src/lane_dump.cpp             # PK4: LaneDump=N - samples of the depth and vector lanes, a development aid (off by default)
+    src/ahead.cpp                 # PK10: ShowAhead=1 - a frame is shown with the last change moved onto it, before its own evaluate (off by default)
     src/tick_hook.cpp             # PK9: FrameCapTick=1 - the automatic cap holds where the game starts a step (off by default). A stub unless SafetyHook
     src/auto_cap.cpp              # PK3: FrameCapAuto=1 - the game starts a frame when the neural card is nearly ready for it (off by default)
     src/lanes.cpp                 # PK5: depth and vectors packed 4:1 across the bus (PackLanes; off by default)

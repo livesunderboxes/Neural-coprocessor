@@ -103,6 +103,14 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
 // its frames on. One relaxed load with the key absent; never a wait.
 void game_present_mark();
 
+// PK10 (ShowAhead=1; ahead.hpp). can_carry(): record() may be called for frame B in a list in front of B's own evaluate, with a
+// picture that is made there. vector_unit(): one vector unit as a share of the picture, as forward_take() uses it. carried(): the
+// list that made frame f's pictures ends at fg_ahead's fence `value`; the pair is handed to the pacing thread now and shown once
+// that has passed. The handoff() that follows B's evaluate then finds nothing left to do.
+bool can_carry();
+void vector_unit(float &x, float &y);
+bool carried(unsigned long long value, unsigned long long f);
+
 // Bridge thread, where present_frame would be called. True: the module presents this
 // frame (the caller must NOT call present_frame). False: the caller presents as today.
 bool handoff(float r, float g, float b);
