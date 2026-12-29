@@ -29,6 +29,7 @@ ID3D12Resource    *g_stage = nullptr;                 // DEFAULT heap, game devi
 ID3D12CommandQueue *g_cq = nullptr;                   // COPY queue, game device
 ID3D12CommandAllocator *g_ca = nullptr;
 ID3D12GraphicsCommandList *g_cl[MAX_RING] = {};       // prerecorded: stage slot k -> gxfer slot k
+ID3D12GraphicsCommandList *g_cl_all[MAX_RING] = {};   // PK6: the same with both raw copies of the vectors; only when the slot has two
 ID3D12Fence       *g_sf = nullptr;                    // game queue -> copy queue hand-off
 unsigned long long g_last = 0ull;                     // last frame handed to the copy queue
 unsigned long long g_submits = 0ull, g_fail = 0ull, g_bp_waits = 0ull;
@@ -97,7 +98,10 @@ void free_all()
 {
     g_up.store(false, std::memory_order_relaxed);
     for (unsigned k = 0; k < MAX_RING; ++k)
+    {
         if (g_cl[k] != nullptr) { g_cl[k]->Release(); g_cl[k] = nullptr; }
+        if (g_cl_all[k] != nullptr) { g_cl_all[k]->Release(); g_cl_all[k] = nullptr; }
+    }
     if (g_cts != nullptr) { g_cts->Release(); g_cts = nullptr; }
     if (g_tsrb != nullptr)
     {
@@ -139,7 +143,7 @@ void dma_sample(ID3D12Fence *gfence)
 
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
          unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring, const mgpu::pack::geom *pack,
-         const mgpu::lanes::geom *lanes)
+         const mgpu::lanes::geom *lanes, unsigned long long judge_off)
 {
     free_all();
     if (!read_key()) return false;   // key absent / 0: the module does not exist
@@ -208,22 +212,32 @@ bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
     if (SUCCEEDED(h) && lanes != nullptr) (void)mgpu::lanes::enc_arm(gdev, *lanes, g_stage, slot_bytes, ring);   // PK5 (PackLanes=1 only)
 
     // The RING prerecorded lists: stage slot k -> gxfer slot k, the whole slot.
-    for (unsigned k = 0; k < ring && SUCCEEDED(h); ++k)
+    // PK6: a slot with a second copy of the vectors gets two lists, one without it and one with everything.
+    if (judge_off >= slot_bytes) judge_off = 0ull;
+    for (unsigned n = 0; n < ring * (judge_off != 0ull ? 2u : 1u) && SUCCEEDED(h); ++n)
     {
-        h = gdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, g_ca, nullptr, IID_PPV_ARGS(&g_cl[k]));
+        const unsigned k = n % ring;
+        const bool all = judge_off == 0ull || n >= ring;
+        ID3D12GraphicsCommandList *&cl = n >= ring ? g_cl_all[k] : g_cl[k];
+        h = gdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, g_ca, nullptr, IID_PPV_ARGS(&cl));
         if (FAILED(h)) break;
         const UINT64 off = (UINT64)k * slot_bytes;
-        if (g_cts != nullptr) g_cl[k]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u);
-        const UINT64 raw_end = mgpu::lanes::enc_active() ? mgpu::lanes::enc_from() : slot_bytes;   // PK5 moves the rest itself
-        if (mgpu::pack::enc_active()) mgpu::pack::enc_record_copy(g_cl[k], k, gxfer, g_stage, raw_end);   // PK1
-        else g_cl[k]->CopyBufferRegion(gxfer, off, g_stage, off, raw_end);
-        if (mgpu::lanes::enc_active()) mgpu::lanes::enc_record_copy(g_cl[k], k, gxfer);
+        if (g_cts != nullptr) cl->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u);
+        const bool lanes_up = mgpu::lanes::enc_active();
+        const UINT64 raw_end = lanes_up ? mgpu::lanes::enc_from() : all ? slot_bytes : judge_off;   // PK5 moves the rest itself
+        if (mgpu::pack::enc_active()) mgpu::pack::enc_record_copy(cl, k, gxfer, g_stage, raw_end);   // PK1
+        else cl->CopyBufferRegion(gxfer, off, g_stage, off, raw_end);
+        if (lanes_up)
+        {
+            mgpu::lanes::enc_record_copy(cl, k, gxfer);
+            if (n >= ring) cl->CopyBufferRegion(gxfer, off + lanes->mvec_off, g_stage, off + lanes->mvec_off, slot_bytes - lanes->mvec_off);   // clear of the packed frame, which ends inside the depth region
+        }
         if (g_cts != nullptr)
         {
-            g_cl[k]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u + 1u);
-            g_cl[k]->ResolveQueryData(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u, 2, g_tsrb, (UINT64)k * 16ull);
+            cl->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u + 1u);
+            cl->ResolveQueryData(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u, 2, g_tsrb, (UINT64)k * 16ull);
         }
-        h = g_cl[k]->Close();
+        h = cl->Close();
     }
 
     if (FAILED(h))
@@ -261,7 +275,7 @@ ID3D12Resource *dst(ID3D12Resource *gxfer)
 // done), the copy queue waits on that, moves every slot not yet moved up to f into
 // gxfer, and signals gfence. Then the game's queue is told to wait - ON THE GPU -
 // for gfence f+2-RING, so the slot its next frame writes has been moved out.
-bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f)
+bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f, bool judged)
 {
     if (!active() || g_cq == nullptr || g_sf == nullptr)
         return SUCCEEDED(gq->Signal(gfence, f));
@@ -289,7 +303,11 @@ bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f)
     mgpu::latsplit::sig(f, g_sf, gfence);   // R402: the time of this hand-over; nothing else
     ID3D12CommandList *ls[MAX_RING];
     UINT n = 0;
-    for (unsigned long long k = from; k <= f; ++k) ls[n++] = g_cl[(unsigned)((k - 1ull) % g_ring)];
+    for (unsigned long long k = from; k <= f; ++k)
+    {
+        const unsigned i = (unsigned)((k - 1ull) % g_ring);
+        ls[n++] = (g_cl_all[i] != nullptr && (judged || k != f)) ? g_cl_all[i] : g_cl[i];   // PK6; one that was not handed over in its turn is moved whole
+    }
     g_cq->ExecuteCommandLists(n, ls);
     const bool ok = SUCCEEDED(g_cq->Signal(gfence, f));
     if (!ok) ++g_fail;

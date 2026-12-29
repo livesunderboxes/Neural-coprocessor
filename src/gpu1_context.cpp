@@ -20484,6 +20484,13 @@ void stream_request()
     mgpu::diag::info(l);
 }
 
+// PK6: does frame n carry both copies of its vectors? Set by the tail copy while the judge's window is open (R315b), on this same
+// thread and before the hand-over; the judge reads a slot under the same flag. No lock: the flags are atomics.
+static bool r315_carries(const stream_state &s, unsigned long long n)
+{
+    return n != 0ull && s.r315_both[(unsigned)((n - 1ull) % stream_state::RING)].load(std::memory_order_acquire) != 0u;
+}
+
 // Game thread, every frame, with the game's command list open.
 // L3. THE PRODUCED-COUNT SIGNAL, ONE EVENT EARLIER.
 //
@@ -20514,7 +20521,7 @@ void stream_on_present(void *cmd_queue_v)
     ID3D12CommandQueue *gq = reinterpret_cast<ID3D12CommandQueue *>(cmd_queue_v);
     if (gq == nullptr) return;
 
-    if (mgpu::stage::signal(gq, s.gfence, s.produced)) s.gsignaled = s.produced;   // R275; R333: routed, the old call when off
+    if (mgpu::stage::signal(gq, s.gfence, s.produced, r315_carries(s, s.produced))) s.gsignaled = s.produced;   // R275; R333: routed, the old call when off
 }
 
 // R409: the SignalAt=2 door, shared by finish_present (D3D12) and the DX11 after-submit. NO s.cs: the game thread never
@@ -20530,7 +20537,7 @@ static void r409_signal_door(void *queue_v)
     ID3D12Fence *f = s.sig_fence.load(std::memory_order_seq_cst);
     const unsigned long long n = s.produced_a.load(std::memory_order_acquire);
     ID3D12CommandQueue *gq = reinterpret_cast<ID3D12CommandQueue *>(queue_v);
-    if (f != nullptr && n != 0ull && gq != nullptr && mgpu::stage::signal(gq, f, n))
+    if (f != nullptr && n != 0ull && gq != nullptr && mgpu::stage::signal(gq, f, n, r315_carries(s, n)))
     {
         s.sig_gsignaled.store(n, std::memory_order_relaxed);   // R275: the drain target
         mgpu::autocap::announced(n, f);   // PK3: inside the gate teardown waits for
@@ -21890,7 +21897,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 (s.depth_mode == 0 || s.depth_bytes == 0 || s.mvec_mode != 3 || s.mvec_bytes2 == 0) ? "this run does not carry both depth and vectors" :
                 (s.mvec_fp2.Footprint.Width != lg.w || s.mvec_fp2.Footprint.Height != lg.h) ? "depth and vectors differ in size" :
                 !mgpu::lanes::fits(lg) ? "their format is not one it can pack" :
-                (s.mvec2_off != 0 || s.latch_k_ini != 0u || s.sc_on != 0u) ? "MVecBarrierSource=2, MVecLatchOffset and StrobeCalib read raw vectors" : nullptr;
+                (s.latch_k_ini != 0u || s.sc_on != 0u) ? "MVecLatchOffset and StrobeCalib read the raw vectors of other frames" : nullptr;
             if (no != nullptr)
             {
                 snprintf(line, sizeof line, "[MGPU][PK5] PackLanes=1 but %s (depth %ux%u fmt=%d, vectors %ux%u fmt=%d) - OFF for this run, both are copied as they are.", no,
@@ -21900,7 +21907,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
         }
         s.pk_check_off = ini_read_sr_int("MVecCheck", 1, 0, 1) == 0;   // PK3
-        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr, lanes_try ? &lg : nullptr);
+        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr, lanes_try ? &lg : nullptr, s.mvec2_off);
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
         mgpu::autocap::arm();   // PK3 (FrameCapAuto=1)
         // R300h (T1.16a, Gpu0Timers=1 only): GPU 0 timestamps on the game's device. A failure only turns
@@ -22124,7 +22131,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                     if (s.pack_on != pk_enc) mgpu::diag::warn("[MGPU][PK1] the unpacking half is not up - PackColor OFF for this run, the raw picture is copied.");
                     if (s.lanes_on != lanes_enc) mgpu::diag::warn("[MGPU][PK5] the unpacking half is not up - PackLanes OFF for this run, depth and vectors are copied as they are.");
                     mgpu::stage::release();
-                    (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, s.pack_on ? &pk : nullptr, s.lanes_on ? &lg : nullptr);
+                    (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, s.pack_on ? &pk : nullptr, s.lanes_on ? &lg : nullptr, s.mvec2_off);
                     if (s.pack_on && !mgpu::pack::enc_active()) { mgpu::pack::dec_release(); s.pack_on = false; }
                     if (s.lanes_on && !mgpu::lanes::enc_active()) { mgpu::lanes::dec_release(); s.lanes_on = false; }
                 }
@@ -22497,7 +22504,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // L3: at SignalAt=1 the signal is issued from the PRESENT event
         // instead, one event earlier, which is a whole frame earlier. See
         // stream_on_present.
-        if (s.signal_at == 0u && mgpu::stage::signal(gq, s.gfence, s.produced))   // R333: routed, the old call when off
+        if (s.signal_at == 0u && mgpu::stage::signal(gq, s.gfence, s.produced, r315_carries(s, s.produced)))   // R333: routed, the old call when off
             s.gsignaled = s.produced;   // R275
     }
 

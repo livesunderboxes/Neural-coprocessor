@@ -63,7 +63,7 @@ static void scene(std::vector<unsigned> &depth, std::vector<unsigned> &mvec, uns
     }
 }
 
-static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_picture, unsigned frames)
+static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_picture, unsigned frames, bool judge = false)   // judge: the slot has a second copy of the vectors, as MVecBarrierSource=2 makes it
 {
     const unsigned RING = 6; const UINT64 HEAD = 512; const char *const names[] = { "street", "depth grows", "broken values", "noise", "distance in meters" };
     ID3D12CommandQueue *gq = nullptr, *cq = nullptr, *nq = nullptr; D3D12_COMMAND_QUEUE_DESC qd{}; OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&gq))); OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&nq))); qd.Type = D3D12_COMMAND_LIST_TYPE_COPY; OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq)));
@@ -72,9 +72,9 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_pict
     auto up512 = [](UINT64 v) { return (v + 511) / 512 * 512; }; const unsigned pw = 640, ph = 360, ppitch = 2560; const UINT64 pic = (UINT64)ppitch * ph;
     mgpu::pack::geom pg; pg.w = pw; pg.h = ph; pg.pitch = ppitch; pg.fmt = DXGI_FORMAT_R8G8B8A8_UNORM; pg.color_off = HEAD; pg.tail_off = up512(HEAD + pic);
     mgpu::lanes::geom g; g.w = w; g.h = h; g.depth_pitch = g.mvec_pitch = pitch; g.depth_fmt = fm[0]; g.mvec_fmt = fm[1]; g.depth_off = pg.tail_off; g.mvec_off = up512(g.depth_off + raw); g.end = g.mvec_off + raw; g.away = kd == AWAY;
-    const UINT64 slot = up512(g.end); ID3D12Resource *shared = nullptr, *up = nullptr, *rb = nullptr, *whole = nullptr, *tex[2][2] = {}; OK(buffer(d, slot * RING, D3D12_HEAP_TYPE_DEFAULT, &shared)); OK(buffer(d, slot, D3D12_HEAP_TYPE_UPLOAD, &up)); OK(buffer(d, up512(raw) * 2, D3D12_HEAP_TYPE_READBACK, &rb)); OK(buffer(d, slot, D3D12_HEAP_TYPE_READBACK, &whole));
+    const UINT64 second = up512(g.end), slot = judge ? up512(second + raw) : second; ID3D12Resource *shared = nullptr, *up = nullptr, *rb = nullptr, *whole = nullptr, *tex[2][2] = {}; OK(buffer(d, slot * RING, D3D12_HEAP_TYPE_DEFAULT, &shared)); OK(buffer(d, slot, D3D12_HEAP_TYPE_UPLOAD, &up)); OK(buffer(d, up512(raw) * 2, D3D12_HEAP_TYPE_READBACK, &rb)); OK(buffer(d, slot, D3D12_HEAP_TYPE_READBACK, &whole));
     ID3D12Fence *gf = nullptr, *cf = nullptr, *nf = nullptr; OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gf))); OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cf))); OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nf)));
-    CHECK(mgpu::lanes::wanted()); CHECK(mgpu::lanes::fits(g)); CHECK(mgpu::stage::arm(d, gq, shared, slot * RING, slot, RING, with_picture ? &pg : nullptr, &g)); CHECK(mgpu::lanes::enc_active()); CHECK(mgpu::pack::enc_active() == with_picture); CHECK(mgpu::lanes::dec_arm(d, g));
+    CHECK(mgpu::lanes::wanted()); CHECK(mgpu::lanes::fits(g)); CHECK(mgpu::stage::arm(d, gq, shared, slot * RING, slot, RING, with_picture ? &pg : nullptr, &g, judge ? second : 0)); CHECK(mgpu::lanes::enc_active()); CHECK(mgpu::pack::enc_active() == with_picture); CHECK(mgpu::lanes::dec_arm(d, g));
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; for (unsigned i = 0; i < 2; ++i) { for (unsigned t = 0; t < 2; ++t) { td.Format = fm[t]; OK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tex[i][t]))); } mgpu::lanes::dec_bind(i, tex[i][0], tex[i][1]); }
     ID3D12CommandAllocator *ga = nullptr, *ca = nullptr, *na = nullptr; ID3D12GraphicsCommandList *gl = nullptr, *cl = nullptr, *nl = nullptr;
     OK(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ga))); OK(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&ca))); OK(d->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&na)));
@@ -85,10 +85,10 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_pict
         const unsigned k = (f - 1) % RING, ii = f & 1; const UINT64 off = (UINT64)k * slot; const bool same_list = f % 4 == 3;   // now and then the inline path
         const bool want[2] = { f % 7 != 5, f % 7 != 6 };   // now and then a frame that came without one of them
         const bool held = f % 5 == 2 && f != frames;       // and one whose hand-over comes together with the next frame's
-        D0.swap(D); M0.swap(M); scene(D, M, w, h, kd, f); memset(u, (int)f, HEAD); memset(u + HEAD, 90, (size_t)pic); for (unsigned y = 0; y < h; ++y) { memcpy(u + g.depth_off + (size_t)y * pitch, &D[(size_t)y * w], w * 4u); memcpy(u + g.mvec_off + (size_t)y * pitch, &M[(size_t)y * w], w * 4u); }
+        D0.swap(D); M0.swap(M); scene(D, M, w, h, kd, f); memset(u, (int)f, HEAD); memset(u + HEAD, 90, (size_t)pic); for (unsigned y = 0; y < h; ++y) { memcpy(u + g.depth_off + (size_t)y * pitch, &D[(size_t)y * w], w * 4u); memcpy(u + g.mvec_off + (size_t)y * pitch, &M[(size_t)y * w], w * 4u); } if (judge) memset(u + second, (int)(f + 100), (size_t)raw);
         OK(ga->Reset()); OK(gl->Reset(ga, nullptr)); gl->CopyBufferRegion(mgpu::stage::dst(shared), off, up, 0, slot); OK(gl->Close()); ID3D12CommandList *l = gl; gq->ExecuteCommandLists(1, &l);
         if (held) { ID3D12Fence *t = nullptr; OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&t))); OK(gq->Signal(t, 1)); wait(t, 1); t->Release(); continue; }
-        CHECK(mgpu::stage::signal(gq, gf, f));
+        const bool both = judge && f % 4 < 2; CHECK(mgpu::stage::signal(gq, gf, f, both));   // a judged frame carries both raw copies as well
         for (int back = (f > 1 && (f - 1) % 5 == 2) ? 1 : 0; back >= 0; --back)   // the held frame first
         {
             const unsigned ff = f - back, kk = (ff - 1) % RING, jj = back ? ii ^ 1 : ii; const UINT64 o = (UINT64)kk * slot; const std::vector<unsigned> &A = back ? D0 : D, &B = back ? M0 : M; const UINT64 v = (UINT64)f * 2 - back;
@@ -104,6 +104,11 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, kind kd, bool with_pict
             nl->CopyBufferRegion(whole, 0, shared, o, slot); OK(nl->Close()); OK(nq->Wait(cf, v)); l = nl; nq->ExecuteCommandLists(1, &l); OK(nq->Signal(nf, v)); wait(nf, v);
             unsigned char *p = nullptr, *q = nullptr; OK(rb->Map(0, nullptr, (void **)&p)); OK(whole->Map(0, nullptr, (void **)&q));
             CHECK(q[0] == (unsigned char)ff && q[HEAD - 1] == (unsigned char)ff); if (!with_picture) CHECK(q[HEAD] == 90 && q[HEAD + pic - 1] == 90);   // the seal and the picture are where they were
+            if (judge)
+            {   // a judged frame, and one that was not handed over in its turn: both raw copies as staged. Any other: neither
+                bool first = true; for (unsigned y = 0; y < h; ++y) first = first && memcmp(q + g.mvec_off + (size_t)y * pitch, &B[(size_t)y * w], w * 4u) == 0;
+                const bool there = both || back; CHECK(first == there); CHECK((q[second] == (unsigned char)(ff + 100) && q[second + raw - 1] == (unsigned char)(ff + 100)) == there);
+            }
             const unsigned *head = (const unsigned *)(q + g.depth_off), level = head[0]; CHECK(level < 15 || kd == NOISE); const double step = ldexp(1., (int)level - 10);
             double worst_d = 0, worst_m = 0; size_t odd = 0, over = 0; std::vector<unsigned> now[2]; now[0].resize((size_t)w * h); now[1].resize((size_t)w * h);
             for (unsigned y = 0; y < h; ++y) { memcpy(&now[0][(size_t)y * w], p + (size_t)y * pitch, w * 4u); memcpy(&now[1][(size_t)y * w], p + up512(raw) + (size_t)y * pitch, w * 4u); }
@@ -133,7 +138,7 @@ int main()
     IDXGIFactory4 *fac = nullptr; IDXGIAdapter *warp = nullptr; ID3D12Device *d = nullptr; if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac))) || FAILED(fac->EnumWarpAdapter(IID_PPV_ARGS(&warp))) || FAILED(D3D12CreateDevice(warp, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)))) { printf("no software device\n"); return 2; }
     ID3D12InfoQueue *iq = nullptr; if (layer) d->QueryInterface(IID_PPV_ARGS(&iq));
     ini("StageCopy=1\r\nPackColor=1\r\nPackLanes=1\r\n");
-    CHECK(run(d, 1280, 536, STREET, true, 23)); CHECK(run(d, 1000, 563, STREET, false, 9)); CHECK(run(d, 1280, 536, AWAY, true, 9)); CHECK(run(d, 640, 360, BROKEN, false, 9)); CHECK(run(d, 640, 360, NOISE, true, 9)); CHECK(run(d, 640, 360, METERS, false, 9)); CHECK(run(d, 3408, 1440, STREET, true, 4));
+    CHECK(run(d, 1280, 536, STREET, true, 23)); CHECK(run(d, 1000, 563, STREET, false, 9)); CHECK(run(d, 1280, 536, AWAY, true, 9)); CHECK(run(d, 640, 360, BROKEN, false, 9)); CHECK(run(d, 640, 360, NOISE, true, 9)); CHECK(run(d, 640, 360, METERS, false, 9)); CHECK(run(d, 640, 360, STREET, true, 14, true)); CHECK(run(d, 1000, 563, STREET, false, 9, true)); CHECK(run(d, 3408, 1440, STREET, true, 4));
     { mgpu::lanes::geom g; g.w = 1280; g.h = 536; g.depth_pitch = g.mvec_pitch = 5120; g.depth_fmt = DXGI_FORMAT_R32_FLOAT; g.mvec_fmt = DXGI_FORMAT_R16G16_FLOAT; g.depth_off = 512; g.mvec_off = 512 + 5120 * 536; g.end = g.mvec_off + 5120 * 536; CHECK(mgpu::lanes::fits(g)); auto b = g; b.depth_fmt = DXGI_FORMAT_R16_UNORM; CHECK(!mgpu::lanes::fits(b)); b = g; b.mvec_off = 1024; CHECK(!mgpu::lanes::fits(b)); b = g; b.w = 0; CHECK(!mgpu::lanes::fits(b)); }
     ini("StageCopy=1\r\nPackColor=1\r\nPackLanes=0\r\n"); CHECK(!mgpu::lanes::wanted()); ini("StageCopy=1\r\n"); CHECK(!mgpu::lanes::wanted());
     if (iq != nullptr)

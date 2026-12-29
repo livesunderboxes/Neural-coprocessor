@@ -60,7 +60,8 @@ namespace mgpu::stage
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
          unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring,
          const mgpu::pack::geom *pack = nullptr,     // PK1: the colour region, when it is to be packed (nullptr: raw)
-         const mgpu::lanes::geom *lanes = nullptr);  // PK5: depth and vectors, the same
+         const mgpu::lanes::geom *lanes = nullptr,   // PK5: depth and vectors, the same
+         unsigned long long judge_off = 0ull);       // PK6: where the slot's second copy of the vectors starts (0: there is none)
 
 // One relaxed load.
 bool active();
@@ -69,9 +70,13 @@ bool active();
 // otherwise. Same layout either way.
 ID3D12Resource *dst(ID3D12Resource *gxfer);
 
+// PK6. The second copy of the vectors (MVecBarrierSource=2) is only read while its judge is comparing: 24 frames after the arm
+// and every 18000. `judged` says that this frame carries both: then the whole slot is moved - with PK5 the packed frame plus both
+// raw copies, so the judge compares what it always has. Any other frame leaves the second copy behind, and with PK5 the first.
+//
 // THE PRODUCED-COUNT SIGNAL, routed. Returns true when gfence was signalled at f
 // (the caller records gsignaled = f, R275). Off: exactly gq->Signal(gfence, f).
-bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f);
+bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f, bool judged = true);
 
 // From stream_release, BEFORE gxfer is released: drains the copy queue (bounded)
 // and frees everything.

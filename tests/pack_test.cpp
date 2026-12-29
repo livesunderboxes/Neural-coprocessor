@@ -63,7 +63,7 @@ static double psnr(const unsigned char *a, const unsigned char *b, unsigned w, u
     e /= 3. * w * h; return e == 0 ? 999. : 10 * log10((double)m * m / e);
 }
 
-static bool run(ID3D12Device *d, unsigned w, unsigned h, DXGI_FORMAT fmt, bool want_pack, unsigned frames)
+static bool run(ID3D12Device *d, unsigned w, unsigned h, DXGI_FORMAT fmt, bool want_pack, unsigned frames, bool judge = false)   // judge: the last half of `extra` is a region that only some frames carry
 {
     const unsigned RING = 6; const UINT64 HEAD = 512;
     ID3D12CommandQueue *gq = nullptr, *cq = nullptr, *nq = nullptr; D3D12_COMMAND_QUEUE_DESC qd{}; OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&gq))); OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&nq))); qd.Type = D3D12_COMMAND_LIST_TYPE_COPY; OK(d->CreateCommandQueue(&qd, IID_PPV_ARGS(&cq)));
@@ -74,7 +74,7 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, DXGI_FORMAT fmt, bool w
     ID3D12Fence *gf = nullptr, *cf = nullptr, *nf = nullptr; OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gf))); OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&cf))); OK(d->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&nf)));
     mgpu::pack::geom g; g.w = w; g.h = h; g.pitch = fp.Footprint.RowPitch; g.fmt = fmt; g.color_off = HEAD; g.tail_off = tail;
     const auto t0 = std::chrono::steady_clock::now();
-    CHECK(mgpu::stage::arm(d, gq, shared, slot * RING, slot, RING, mgpu::pack::wanted() ? &g : nullptr)); CHECK(mgpu::pack::enc_active() == want_pack);
+    CHECK(mgpu::stage::arm(d, gq, shared, slot * RING, slot, RING, mgpu::pack::wanted() ? &g : nullptr, nullptr, judge ? tail + extra / 2 : 0)); CHECK(mgpu::pack::enc_active() == want_pack);
     if (want_pack) CHECK(mgpu::pack::dec_arm(d, g, fmt));
     printf("%ux%u fmt=%d pack=%d: arm took %.0f ms\n", w, h, (int)fmt, want_pack, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT; for (unsigned i = 0; i < 2; ++i) { OK(d->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tex[i]))); mgpu::pack::dec_bind(i, tex[i]); }
@@ -87,7 +87,7 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, DXGI_FORMAT fmt, bool w
         const unsigned k = (f - 1) % RING, ii = f & 1; const UINT64 off = (UINT64)k * slot; const bool same_list = f % 4 == 3;   // now and then the inline path
         picture(src, w, h, fp.Footprint.RowPitch, fmt, f); memset(u, (int)f, HEAD); memcpy(u + HEAD, src.data(), (size_t)raw < src.size() ? (size_t)raw : src.size()); memset(u + tail, 200 - (int)f, extra);
         OK(ga->Reset()); OK(gl->Reset(ga, nullptr)); gl->CopyBufferRegion(mgpu::stage::dst(shared), off, up, 0, slot); OK(gl->Close()); ID3D12CommandList *l = gl; gq->ExecuteCommandLists(1, &l);
-        CHECK(mgpu::stage::signal(gq, gf, f));
+        const bool whole = !judge || f % 3 == 0; CHECK(mgpu::stage::signal(gq, gf, f, whole));
         OK(ca->Reset()); OK(cl->Reset(ca, nullptr)); D3D12_TEXTURE_COPY_LOCATION a{}, b{}; a.pResource = shared; a.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; a.PlacedFootprint = fp; a.PlacedFootprint.Offset = off + HEAD; b.pResource = tex[ii]; b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         if (!same_list || !want_pack) { if (want_pack) mgpu::pack::dec_copy(cl, ii, shared, off, false); else cl->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr); }
         OK(cl->Close()); OK(cq->Wait(gf, f)); l = cl; cq->ExecuteCommandLists(1, &l); OK(cq->Signal(cf, f));
@@ -99,7 +99,7 @@ static bool run(ID3D12Device *d, unsigned w, unsigned h, DXGI_FORMAT fmt, bool w
         t.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; t.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON; nl->ResourceBarrier(1, &t);
         nl->CopyBufferRegion(tail_rb, 0, shared, off, slot); OK(nl->Close()); OK(nq->Wait(cf, f)); l = nl; nq->ExecuteCommandLists(1, &l); OK(nq->Signal(nf, f)); wait(nf, f);
         unsigned char *p = nullptr, *q = nullptr; bool alpha = false; OK(rb->Map(0, nullptr, (void **)&p)); OK(tail_rb->Map(0, nullptr, (void **)&q)); const double db = psnr(src.data(), p, w, h, fp.Footprint.RowPitch, fmt, alpha);
-        CHECK(alpha); CHECK(q[0] == (unsigned char)f && q[HEAD - 1] == (unsigned char)f && q[tail] == (unsigned char)(200 - f) && q[slot - 1] == (unsigned char)(200 - f));   // seal, depth and vectors untouched
+        CHECK(alpha); CHECK(q[0] == (unsigned char)f && q[HEAD - 1] == (unsigned char)f && q[tail] == (unsigned char)(200 - f) && q[tail + extra / 2 - 1] == (unsigned char)(200 - f)); CHECK((q[slot - 1] == (unsigned char)(200 - f)) == whole);   // seal, depth and vectors untouched
         if (want_pack) CHECK(db > 42.); else CHECK(db == 999.); if (f <= 2 || f == frames) printf("  frame %u%s: PSNR %.1f dB\n", f, same_list ? " (inline)" : "", db);
         D3D12_RANGE none{}; rb->Unmap(0, &none); tail_rb->Unmap(0, &none);
     }
@@ -116,7 +116,7 @@ int main()
     ID3D12InfoQueue *iq = nullptr; if (layer) d->QueryInterface(IID_PPV_ARGS(&iq));
     ini("StageCopy=1\r\nPackColor=1\r\n");
     CHECK(run(d, 1280, 536, DXGI_FORMAT_R10G10B10A2_UNORM, true, 14)); CHECK(run(d, 1001, 563, DXGI_FORMAT_R8G8B8A8_UNORM, true, 5)); CHECK(run(d, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM, true, 5)); CHECK(run(d, 3840, 1600, DXGI_FORMAT_R10G10B10A2_UNORM, true, 3));
-    ini("StageCopy=1\r\nPackColor=0\r\n"); CHECK(run(d, 1280, 536, DXGI_FORMAT_R10G10B10A2_UNORM, false, 8));
+    ini("StageCopy=1\r\nPackColor=0\r\n"); CHECK(run(d, 1280, 536, DXGI_FORMAT_R10G10B10A2_UNORM, false, 8)); CHECK(run(d, 640, 360, DXGI_FORMAT_R8G8B8A8_UNORM, false, 14, true)); ini("StageCopy=1\r\nPackColor=1\r\n"); CHECK(run(d, 640, 360, DXGI_FORMAT_R8G8B8A8_UNORM, true, 14, true));
     if (iq != nullptr)
     {
         const UINT64 n = iq->GetNumStoredMessages(); unsigned shown = 0, bad = 0;

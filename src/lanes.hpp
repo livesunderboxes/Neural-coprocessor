@@ -16,8 +16,9 @@
 //   - The slot layout and the seal do not change. The packed frame sits at the start of the depth region.
 //   - The volume is constant. What gives in a hard frame is the accuracy; the log says how much (motion step in pixels).
 //   - NEVER FATAL. If either half does not come up, both are off for the run and the raw regions are copied.
-//   - Not with NRVectors=chain, SRVectors=chain, MVecBarrierSource=2 or a vector latch offset: they read raw vectors of other
-//     frames out of the ring.
+//   - Not with NRVectors=chain, SRVectors=chain or a vector latch offset: they read raw vectors of other frames out of the ring.
+//   - MVecBarrierSource=2 (the shipped default) compares two raw copies of a frame's vectors now and then. gpu0_stage moves both
+//     beside the packed frame while it does (PK6).
 //   - Threads: as pack.hpp.
 //
 // The format is described in lane_codec.hpp.
