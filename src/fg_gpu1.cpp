@@ -248,6 +248,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     g_far  = fkey("FGFar", 10000.0f, 1.0f, 1.0e7f);
     const char *inv = mgpu::config::find(buf.data(), got, "FGInvertMV"); g_invert = inv != nullptr && atoi(inv) == 1;
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");      g_pace = !(pc != nullptr && atoi(pc) == 0);
+    g_clk.share = (double)fkey("FGCushion", 100.0f, 0.0f, 100.0f) / 100.0;   // PK2: absent = 100, the landed rule. No pacing thread exists here
     {   // R371 / R372 / R373: absent = the 0.5.1 values (FGPace 1, FGMulti 2, no live re-read, no instruments)
         int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
         g_pace_mode.store(pm, std::memory_order_relaxed);
@@ -652,6 +653,20 @@ void transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE
     cl->ResourceBarrier(1, &t);
 }
 
+// PK2 (FGInstr=1 only): how long a finished neural frame waits before it is presented - the part of the delay that comes
+// after [SEAL] lat. Written by the pacing thread, read and cleared by the bridge thread every 1200 hand-overs.
+std::atomic<long long> g_hold_us{0}, g_hold_n{0};
+void note_hold(const LARGE_INTEGER &t0)
+{
+    if (!g_instr) return;
+    LARGE_INTEGER now{}, fq{};
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+    if (fq.QuadPart == 0 || now.QuadPart < t0.QuadPart) return;
+    const long long us = (now.QuadPart - t0.QuadPart) * 1000000ll / fq.QuadPart;
+    if (us > 500000ll) return;   // a pause, not a wait
+    g_hold_us.fetch_add(us, std::memory_order_relaxed); g_hold_n.fetch_add(1ll, std::memory_order_relaxed);
+}
+
 // ---- the pacing thread ----
 void wait_until(const LARGE_INTEGER &t0, double ms)
 {
@@ -695,6 +710,7 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
         const bool ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
         mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
         if (ok) (real ? g_pres_real : g_pres_gen).fetch_add(1ull, std::memory_order_relaxed);
+        if (ok && real) note_hold(job.t0);   // PK2
         const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
         return ok;
     };
@@ -929,7 +945,7 @@ void thread_main()
             mgpu::gpu1::present_override(job.set->real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             ok = mgpu::gpu1::present_frame(job.r, job.g, job.b);
             mgpu::gpu1::present_override(nullptr, D3D12_RESOURCE_STATE_COMMON);
-            if (ok) g_pres_real.fetch_add(1ull, std::memory_order_relaxed);
+            if (ok) { g_pres_real.fetch_add(1ull, std::memory_order_relaxed); note_hold(job.t0); }   // PK2
             const UINT64 v = mgpu::gpu1::present_last_fence_value(); if (v > fv) fv = v;
         }
         }                                              // ---- end of the 0.5.1 schedule ----
@@ -1527,6 +1543,14 @@ bool handoff(float r, float g, float b)
                  g_gen, n, g_made, g_pres_gen.load(), g_pres_real.load(), g_dropped.load(), g_busy_skips, g_nomv, g_errors,
                  g_half_n ? g_half_sum / g_half_n : 0.0, g_ema_ms);
         mgpu::diag::info(l);
+        if (const long long hn = g_hold_n.exchange(0ll, std::memory_order_relaxed); hn > 0ll)
+        {   // PK2
+            const double hms = (double)g_hold_us.exchange(0ll, std::memory_order_relaxed) / 1000.0 / (double)hn;
+            snprintf(l, sizeof l, "[MGPU][PK2] AFTER THE NEURAL STAGE: a finished neural frame is presented %.2f ms later (mean of %lld; FGPace=%d "
+                     "FGPhase=%d FGCushion=%.0f). Add [SEAL] lat before it and [R403] after it for the way from the game's record to the display.",
+                     hms, hn, g_pace_mode.load(std::memory_order_relaxed), g_phase.load(std::memory_order_relaxed), g_clk.share * 100.0);
+            mgpu::diag::info(l);
+        }
         if (g_ah_seats != 0ull) r399_line("after", n);   // R399
         if (g_phase.load(std::memory_order_relaxed) != 0 || g_ph_pairs != 0ull)
         {   // R401

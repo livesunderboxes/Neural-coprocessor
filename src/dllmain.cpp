@@ -3575,6 +3575,10 @@ static void on_finish_present(reshade::api::command_queue *queue, reshade::api::
         queue->get_device()->get_api() == reshade::api::device_api::d3d12 &&
         reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) == g_r353_game_chain.load(std::memory_order_relaxed))
         mgpu::gpu1::stream_on_finish_present(reinterpret_cast<void *>(static_cast<uintptr_t>(queue->get_native())));
+    // PK2 (FrameCapAfter=1): the cap's sleep comes AFTER this frame was presented and announced to the neural card. In
+    // on_present it sits between the two: whenever the cap is what limits the game, the whole sleep is added to the age
+    // of the frame it was meant to pace. Here it only holds back the start of the next one, which then reads its input later.
+    if (swapchain != nullptr && mgpu::t119::frame_cap() != 0 && mgpu::t119::frame_cap_after()) mgpu_frame_cap_tick(swapchain);
 }
 
 static void on_present(reshade::api::command_queue *queue,
@@ -3631,7 +3635,7 @@ static void on_present(reshade::api::command_queue *queue,
             reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())));
     if (queue == nullptr) return;
     if (mgpu::t119::panel_stats()) t117_count_game_present(swapchain);   // T1.17 (PanelStats=1)
-    if (mgpu::t119::frame_cap() != 0) mgpu_frame_cap_tick(swapchain);    // T1.1 (FrameCap=20..500)
+    if (mgpu::t119::frame_cap() != 0 && !mgpu::t119::frame_cap_after()) mgpu_frame_cap_tick(swapchain);    // T1.1 (FrameCap=20..500)
     {
         mgpu::stallwatch::scope sw(mgpu::stallwatch::S_STREAM);
         mgpu::gpu1::stream_on_present(

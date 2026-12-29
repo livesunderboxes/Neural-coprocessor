@@ -17,6 +17,7 @@ namespace
                       g_prod{false}, g_t0{false}, g_slm{false}, g_bcg{false}, g_nofb{false},
                       g_pah{false}, g_pst{false}, g_pp{false}, g_fcp{false};
     std::atomic<int>  g_slc{0}, g_fc{0};
+std::atomic<bool> g_fca{false};   // PK2: FrameCapAfter
     std::mutex g_mx;
     mgpu::tdiag::config g_tc;
     mgpu::perf::config  g_pc;
@@ -101,6 +102,7 @@ void load(const char *b, std::size_t n)
     g_pp.store(is1(b, n, "PanelPersist"), std::memory_order_relaxed);
     {
         const char *fc = val(b, n, "FrameCap");
+        g_fca.store(is1(b, n, "FrameCapAfter"), std::memory_order_relaxed);   // PK2
         g_fcp.store(fc != nullptr, std::memory_order_relaxed);
         const int v = fc != nullptr ? atoi(fc) : 0;
         g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed);
@@ -143,6 +145,7 @@ bool panel_auto_height()    { return g_pah.load(std::memory_order_relaxed); }
 bool panel_stats()          { return g_pst.load(std::memory_order_relaxed); }
 bool panel_persist()        { return g_pp.load(std::memory_order_relaxed); }
 bool frame_cap_present()    { return g_fcp.load(std::memory_order_relaxed); }
+bool frame_cap_after()      { return g_fca.load(std::memory_order_relaxed); }
 int  frame_cap()            { return g_fc.load(std::memory_order_relaxed); }
 void set_frame_cap(int v)   { g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed); }
 }

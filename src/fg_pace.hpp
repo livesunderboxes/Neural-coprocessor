@@ -101,6 +101,7 @@ struct clock_state
     unsigned long long shown = 0, late = 0, gaps = 0, skipped = 0, rebases = 0;
     double err_sum = 0.0;     // |scene time shown - scene time wanted|
     double cushion = 0.0;
+    double share = 1.0;       // PK2 (FGCushion, percent / 100): how much of the cushion below is used; 1 = the landed rule
     void reset() { have = false; next_tick = 0.0; L = 0.0; jit = 0.0; }
     void clear_counts() { shown = late = gaps = skipped = rebases = 0; err_sum = 0.0; }
 };
@@ -126,6 +127,7 @@ bool pair_clock(clock_state &st, double P, double t0, double span, const double 
     double cushion = 2.0 * st.jit;
     if (cushion < P * 0.5) cushion = P * 0.5;
     if (cushion > P * 2.0) cushion = P * 2.0;
+    cushion *= st.share;
     st.cushion = cushion;
     const double Lc = st.L + cushion;
 
