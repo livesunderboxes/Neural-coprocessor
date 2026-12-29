@@ -61,6 +61,7 @@
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
+#include "lane_dump.hpp"   // PK4
 #include "auto_cap.hpp"    // PK3
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
@@ -10372,6 +10373,9 @@ namespace
         // scheme could only latch 1 or 3 frames ahead (a 1,3,1,3 cadence). Key absent: ii == f & 1 everywhere,
         // the walk from cq_issued+1 as today; half_frame / eval_half are written and never read.
         unsigned ll_on = 0u, ll_age = 2u;
+        unsigned ll_arrive = 0u;                       // PK4 (LateLatchArrival=1)
+        unsigned long long ll_on_arrival = 0ull;       // PK4: copies started by the arrival itself
+        double pk4_list = 0.0, pk4_copy = 0.0; unsigned pk4_list_n = 0u, pk4_copy_n = 0u; unsigned long long pk4_hits0 = 0ull;   // PK4: the window of its line
         unsigned long long ll_pending = 0ull;                // frame latched for the next poll (0 = none)
         double ll_list_ms = 0.0, ll_copy_ms = 0.0;          // last direct-list GPU ms (all marks); last copy-queue unpack ms
         unsigned long long ll_issued = 0ull, ll_hits = 0ull, ll_stale = 0ull, ll_early = 0ull, ll_refused = 0ull;
@@ -12108,6 +12112,7 @@ namespace {
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
         mgpu::pack::dec_release();   // PK1: same point, same reason
+        mgpu::lanedump::release();   // PK4: same point, same reason
         s.pack_on = false;
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
@@ -20055,6 +20060,8 @@ void stream_request()
             s.r331_report_at = 0ull; s.r331_bind_depth[0] = s.r331_bind_depth[1] = s.r331_bind_mvec[0] = s.r331_bind_mvec[1] = 0u;
             s.ll_on  = (unsigned)ini_read_sr_int("LateLatch", 0, 0, 1);      // R343
             s.ll_age = (unsigned)ini_read_sr_int("LateLatchAge", 2, 0, 4);   // R343
+            s.ll_arrive = (unsigned)ini_read_sr_int("LateLatchArrival", 0, 0, 1);   // PK4
+            s.ll_on_arrival = 0ull; s.pk4_list = s.pk4_copy = 0.0; s.pk4_list_n = s.pk4_copy_n = 0u; s.pk4_hits0 = 0ull;
             s.ll_pending = 0ull; s.ll_list_ms = s.ll_copy_ms = 0.0;
             s.ll_issued = s.ll_hits = s.ll_stale = s.ll_early = s.ll_refused = 0ull; s.ll_report_at = 0ull;
             s.half_frame[0] = s.half_frame[1] = 0ull; s.eval_half = 0u;
@@ -22090,6 +22097,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
             else if (SUCCEEDED(h) && pk_try)
                 mgpu::diag::warn("[MGPU][PK1] PackColor=1 but the picture is not packed this run (it needs StageCopy=1 and a 32-bit back buffer).");
+            if (SUCCEEDED(h))
+            {   // PK4 (LaneDump=N): samples of the depth and vector lanes for working on their packing
+                mgpu::lanedump::lane ld, lv;
+                ld.off = s.depth_off; ld.w = s.depth_bytes != 0 ? s.depth_fp.Footprint.Width : 0u; ld.h = s.depth_fp.Footprint.Height;
+                ld.pitch = s.depth_fp.Footprint.RowPitch; ld.fmt = s.depth_fp.Footprint.Format;
+                lv.off = s.mvec_off;  lv.w = s.mvec_bytes2 != 0 ? s.mvec_fp2.Footprint.Width : 0u; lv.h = s.mvec_fp2.Footprint.Height;
+                lv.pitch = s.mvec_fp2.Footprint.RowPitch; lv.fmt = s.mvec_fp2.Footprint.Format;
+                mgpu::lanedump::arm(ndev, (unsigned)ini_read_sr_int("LaneDump", 0, 0, 16), ld, lv);
+            }
         }
         else if (ndev == nullptr) h = E_FAIL;
 
@@ -23496,8 +23512,16 @@ static HANDLE r343_timer()
     }
     return g_r343_timer;
 }
+// PK4: set by the fence when the next frame is across the link. Bridge thread only, like the timer.
+static HANDLE g_pk4_event = nullptr;
+static HANDLE pk4_arrival_event()
+{
+    if (g_pk4_event == nullptr) g_pk4_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return g_pk4_event;
+}
 static void r343_timer_close()
 {
+    // g_pk4_event stays: a fence may still hold a registration for it
     if (g_r343_timer != nullptr) { CancelWaitableTimer(g_r343_timer); CloseHandle(g_r343_timer); g_r343_timer = nullptr; }
     g_r343_timer_tried = false;
 }
@@ -23509,8 +23533,13 @@ static void r343_timer_close()
 static DWORD r343_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &lk, unsigned long long f)
 {
     double lead = s.ll_list_ms - s.ll_copy_ms - 1.5;
+    // PK4 (LateLatchArrival=1). This evaluate may still be waiting for its own copy: its end is then that much further away.
+    if (s.ll_arrive != 0u && s.cqf != nullptr && s.cqf->GetCompletedValue() < (UINT64)f) lead += s.ll_copy_ms;
     if (lead < 0.0) lead = 0.0;
     const HANDLE ev = s.nev;
+    ID3D12Fence *const arrivals = (s.ll_arrive != 0u) ? s.nfence : nullptr;   // our own reference: it is read with the lock released
+    if (arrivals != nullptr) arrivals->AddRef();
+    struct hold { ID3D12Fence *f; ~hold() { if (f != nullptr) f->Release(); } } keep{ arrivals };
     lk.unlock();
     bool nr_done = false, failed = false;
     DWORD wr = WAIT_TIMEOUT;
@@ -23539,7 +23568,32 @@ static DWORD r343_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &
         if (s.nev == nullptr || s.cq == nullptr || s.nl == nullptr) return WAIT_FAILED;   // released while we waited unlocked: touch nothing
         if (nr_done) ++s.ll_early;
         r343_latch(s, f);
+        // PK4. Nothing newer than f was across the link at that moment. Without this the next frame's copy then waits until
+        // f is finished, however soon after the look it arrives - and with a copy as long as the evaluate the look comes
+        // almost at once. So: wait for the arrival as well, and start the copy with it.
+        bool look = arrivals != nullptr && !nr_done && s.ll_pending <= f;
         lk.unlock();
+        const HANDLE ae = look ? pk4_arrival_event() : nullptr;
+        while (look && ae != nullptr)
+        {
+            const UINT64 have = arrivals->GetCompletedValue();
+            if (have == (UINT64)-1) break;                            // the device is gone
+            if (have <= (UINT64)f)
+            {
+                if (FAILED(arrivals->SetEventOnCompletion((UINT64)f + 1u, ae))) break;
+                const HANDLE hs[2] = { ev, ae };
+                const DWORD r = WaitForMultipleObjects(2, hs, FALSE, 5000);
+                if (r == WAIT_OBJECT_0) { nr_done = true; wr = r; break; }
+                if (r != WAIT_OBJECT_0 + 1) break;                    // a timeout: the wait below reports it as before
+                continue;                                             // an arrival, or an event set for an earlier frame: look again
+            }
+            lk.lock();
+            if (s.nev == nullptr || s.cq == nullptr || s.nl == nullptr) return WAIT_FAILED;
+            r343_latch(s, f);
+            if (s.ll_pending > f) ++s.ll_on_arrival;
+            look = false;
+            lk.unlock();
+        }
     }
     if (!nr_done && !failed) wr = WaitForSingleObject(ev, 5000);
     lk.lock();
@@ -23801,6 +23855,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                     // R343: the whole direct list, first mark to last - the latch's estimate of how long the NEXT
                     // evaluate takes; taken from every frame (it predicts, it does not report). Key absent: a store.
                     s.ll_list_ms = (double)(tv[stream_state::TS_MARKS - 1] - tv[0]) * 1000.0 / (double)s.ts_freq;
+                    s.pk4_list += s.ll_list_ms; ++s.pk4_list_n;   // PK4
                     if (mgpu::t119::perf_active())
                     {   // R300e1: this job's own GPU1 timestamps, ms - pre-NGX (seal copy + unpack), NGX evaluate, output
                         const double kms = 1000.0 / (double)s.ts_freq;
@@ -23987,6 +24042,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                                      / (double)s.cq_ts_freq;
                     s.cq_ts_sum += cms;
                     s.ll_copy_ms = cms;   // R343: the latch's copy estimate
+                    s.pk4_copy += cms; ++s.pk4_copy_n;   // PK4
                     if (cms < s.cq_ts_min) s.cq_ts_min = cms;
                     if (cms > s.cq_ts_max) s.cq_ts_max = cms;
                     ++s.cq_ts_n;
@@ -24775,6 +24831,14 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                      f, s.ll_age, s.ll_issued, s.ll_hits, s.ll_stale, s.ll_early, s.ll_refused, s.ll_list_ms, s.ll_copy_ms,
                      s.cq_ahead, s.cq_spec, s.cq_fails);
             mgpu::diag::info(ll);
+            if (s.pk4_list_n != 0u && s.pk4_copy_n != 0u)
+            {   // PK4: means over the window, where the line above has the last sample only
+                snprintf(ll, sizeof ll, "[MGPU][PK4] THE NEURAL CARD, last %u evaluated frame(s): a copy takes %.2f ms and the work %.2f ms (means) | %llu of them "
+                         "had their copy started before their turn, %llu since the start of the run by the arrival itself (LateLatchArrival=%u)",
+                         s.pk4_list_n, s.pk4_copy / (double)s.pk4_copy_n, s.pk4_list / (double)s.pk4_list_n, s.ll_hits - s.pk4_hits0, s.ll_on_arrival, s.ll_arrive);
+                mgpu::diag::info(ll);
+                s.pk4_list = s.pk4_copy = 0.0; s.pk4_list_n = s.pk4_copy_n = 0u; s.pk4_hits0 = s.ll_hits;
+            }
         }
         if (run_nr && s.re_on != 0u && f >= s.re_report_at)
         {
@@ -25600,6 +25664,7 @@ void stream_poll()
                                    s.nxfer, slot_off, sizeof(MgpuSeal));
 
             if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            if (run_nr) mgpu::lanedump::record(s.nl, s.nxfer, slot_off, f, mvec_fresh && s.depth_slot_valid[slot] != 0u);   // PK4: nothing unless LaneDump is set
 
             // ---- P4.1: the neural stage, in the SAME list as the seal read ----
             //
@@ -28267,7 +28332,7 @@ void stream_poll()
                     lk.lock();
                     r388_hold.begin();
                 }
-                if (run_nr && wr == WAIT_OBJECT_0) mgpu::autocap::ended(f);   // PK3
+                if (run_nr && wr == WAIT_OBJECT_0) { mgpu::autocap::ended(f); mgpu::lanedump::finished(f); }   // PK3, PK4
                 if (mgpu::t119::perf_active()) mgpu::perf::job_done();   // R300e1
                 if (wr != WAIT_OBJECT_0)
                 {

@@ -14,6 +14,10 @@ using mgpu::autocap::controller;
 struct scene { const char *name; std::function<double(double)> cpu, gpu, nr; double copy, link, noise; std::function<bool(double)> neural_on; };
 struct result { double game, neural, missed, delay, p95, gap_sd, idle; };
 
+// The neural card as gpu1_context runs it: one copy queue, one evaluate at a time. A copy started before its frame's turn
+// (LateLatch) runs beside the evaluate before it. The bridge looks for a newer frame once, `list - copy - 1.5` ms after it
+// has submitted a frame; with ARRIVAL (LateLatchArrival=1) it then also waits for one to arrive.
+static bool ARRIVAL = true;
 static result run(const scene &sc, int mode, double cap, double seconds, unsigned seed = 7)
 {
     std::mt19937 rng(seed); std::normal_distribution<double> nd(0.0, 1.0);
@@ -24,10 +28,9 @@ static result run(const scene &sc, int mode, double cap, double seconds, unsigne
     unsigned long long made = 0, rendered = 0, arrived = 0, taken = 0, evaluated = 0, passed = 0;
     int gs = 0; double g_until = 0; unsigned long long f = 0;                 // game thread: 0 may start, 1 recording, 2 present blocked, 3 held
     double gpu_free = 0, next_cap = 0, hold_to = 0;
-    bool nbusy = false; double n_end = 0, latch_at = 0, nr_est = 25, n_last_end = 0; unsigned long long nf = 0, latched = 0;
+    bool nbusy = false, looked = false; double n_end = 0, latch_at = 0, nr_est = 25, cq_free = 0; unsigned long long nf = 0, latched = 0;
     std::vector<double> delays, ends; double idle = 0;
     auto jit = [&](double v, double rel) { const double k = 1.0 + rel * nd(rng); return v * (k < 0.6 ? 0.6 : k > 1.8 ? 1.8 : k); };
-    (void)n_last_end;
     for (double t = 0; t < END; t += DT)
     {
         // the game's thread
@@ -46,22 +49,27 @@ static result run(const scene &sc, int mode, double cap, double seconds, unsigne
         }
         while (arrived < made && F[arrived + 1].arr <= t) { ++arrived; c.arrived(arrived, t); }
         // the neural card: newest frame wins; a frame that is in by the latch point is copied while the last one is still worked on
-        if (nbusy && latched == 0 && t >= latch_at && arrived > nf) latched = arrived;
+        if (nbusy && latched == 0 && t >= latch_at && (!looked || ARRIVAL) && arrived > nf) { latched = arrived; cq_free = std::max(cq_free, t) + sc.copy; }
+        if (nbusy && t >= latch_at) looked = true;
         if (nbusy && t >= n_end)
         {
-            nbusy = false; n_last_end = t; c.ended(nf, t); if (t > 2000.0) { delays.push_back(t - F[nf].start); ends.push_back(t); } ++evaluated;
+            nbusy = false; c.ended(nf, t); if (t > 2000.0) { delays.push_back(t - F[nf].start); ends.push_back(t); } ++evaluated;
         }
         if (!nbusy && sc.neural_on(t))
         {
-            unsigned long long p = 0; double extra = sc.copy;
-            if (latched > taken && arrived - latched <= 1) { p = latched; extra = 0; }
+            unsigned long long p = 0; bool copied = false;
+            if (latched > taken && arrived - latched <= 1) { p = latched; copied = true; }
             else if (arrived > taken) p = arrived;
             latched = 0;
             if (p)
             {
                 if (taken && t > 2000.0) passed += p - taken - 1;
-                taken = nf = p; nbusy = true; const double w = jit(sc.nr(t), sc.noise * 0.6); n_end = t + 0.8 + extra + w; nr_est = w; latch_at = t + extra + std::max(0.0, nr_est - sc.copy - 1.5);
-                c.began(p, t + 0.8, sc.copy);
+                const double sub = t + 0.8, w = jit(sc.nr(t), sc.noise * 0.6);
+                if (!copied) cq_free = std::max(cq_free, sub) + sc.copy;
+                const double wait = std::max(0.0, cq_free - sub);
+                taken = nf = p; nbusy = true; looked = false; n_end = sub + wait + w;
+                latch_at = sub + std::max(0.0, nr_est - sc.copy - 1.5 + (ARRIVAL && wait > 0.0 ? sc.copy : 0.0)); nr_est = w;
+                c.began(p, sub, sc.copy);
             }
             else if (t > 2000.0) idle += DT;
         }
@@ -79,10 +87,16 @@ int main()
 {
     auto k = [](double v) { return [v](double) { return v; }; }; auto on = [](double) { return true; };
     auto wave = [](double v, double a) { return [v, a](double t) { return v * (1.0 + a * std::sin(t / 2300.0) + 0.5 * a * std::sin(t / 710.0)); }; };
+    {   // what the first build with FrameCapAuto did on the user's rig, 2026-12-29 11:37 (5120x2160, vectors 4096x1728): 30.5 - 32.6 fps with 1 - 3 % missed
+        const scene rig = { "", k(6), wave(24.5, .08), k(17.3), 12.2, 4.0, .08, on };
+        printf("the rig, 5120x2160 with the game's DLSS at 4096x1728\n"); result a[2];
+        for (int m = 0; m < 2; ++m) { ARRIVAL = m == 1; a[m] = run(rig, 2, 0, 60.0); printf("  %-26s neural %5.1f fps | missed %4.1f%% | delay %5.1f ms | uneven %4.1f ms\n", m ? "copy starts on arrival" : "one look per frame", a[m].neural, a[m].missed, a[m].delay, a[m].gap_sd); }
+        check(a[0].neural > 29.0 && a[0].neural < 36.0, "the simulator no longer matches the measured run"); check(a[1].neural > a[0].neural * 1.1 && a[1].missed < 1.0, "starting the copy on arrival brings nothing");
+    }
     const scene S[] = {
-        { "5120x2160, last night", k(6), wave(22, .08), k(24), 7.5, 3.6, .08, on },
-        { "3840x1600 Performance", k(6), wave(17.5, .08), k(16.5), 4.8, 2.4, .08, on },
-        { "3840x1600 Balanced", k(6), wave(17.5, .08), k(22), 4.8, 2.4, .08, on },
+        { "5120x2160, last night", k(6), wave(22, .08), k(17), 9.4, 3.6, .08, on },
+        { "3840x1600 Performance", k(6), wave(17.5, .08), k(12), 6.5, 2.9, .08, on },
+        { "3840x1600 Balanced", k(6), wave(17.5, .08), k(18), 6.5, 2.9, .08, on },
         { "the game's card is slower", k(6), wave(30, .06), k(16), 4.8, 2.4, .06, on },
         { "the CPU is slower", k(27), k(14), k(16), 4.8, 2.4, .06, on },
         { "heavy and light scenes in turn", k(6), [](double t) { return ((int)(t / 6000) & 1) ? 30.0 : 16.0; }, k(20), 5, 2.4, .08, on },

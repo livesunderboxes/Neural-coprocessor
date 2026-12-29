@@ -365,7 +365,9 @@ jobs:
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_test.cpp /Fe:auto_cap_test.exe || exit /b 1
           auto_cap_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_live_test.cpp src\auto_cap.cpp /Fe:auto_cap_live_test.exe /link winmm.lib || exit /b 1
-          auto_cap_live_test.exe
+          auto_cap_live_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\lane_dump_test.cpp src\lane_dump.cpp /Fe:lane_dump_test.exe /link d3d12.lib dxgi.lib || exit /b 1
+          lane_dump_test.exe
 
   # 0.3.0: the launcher, shipped with everything COPY FILES copies. Its
   # payload\ is this run's mgpu_bridge set (the eight files, the shader under
