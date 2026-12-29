@@ -60,6 +60,7 @@ add_library(mgpu_bridge SHARED
     # unless ResidualPass=1|2 is in mgpu.ini: no texture, no kernel, no extra pass.
     src/residual.cpp
     src/gpu0_stage.cpp
+    src/pack.cpp                  # PK1: the picture packed 4:1 across the bus (PackColor; off by default)
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp
     src/fg_instr.cpp

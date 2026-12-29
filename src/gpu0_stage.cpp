@@ -108,6 +108,7 @@ void free_all()
     if (g_sf != nullptr) { g_sf->Release(); g_sf = nullptr; }
     if (g_ca != nullptr) { g_ca->Release(); g_ca = nullptr; }
     if (g_cq != nullptr) { g_cq->Release(); g_cq = nullptr; }
+    mgpu::pack::enc_release();   // PK1: behind the copy queue, which waited for it
     if (g_stage != nullptr) { g_stage->Release(); g_stage = nullptr; }
     g_gxfer = nullptr;
     g_ring = 0u; g_slot_bytes = 0ull; g_last = 0ull;
@@ -136,7 +137,7 @@ void dma_sample(ID3D12Fence *gfence)
 } // namespace
 
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
-         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring)
+         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring, const mgpu::pack::geom *pack)
 {
     free_all();
     if (!read_key()) return false;   // key absent / 0: the module does not exist
@@ -200,6 +201,9 @@ bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
         }
     }
 
+    // PK1 (PackColor=1 only): the packing half, before the lists that move what it writes. Not up: the raw slot moves.
+    if (SUCCEEDED(h) && pack != nullptr) (void)mgpu::pack::enc_arm(gdev, *pack, g_stage, slot_bytes, ring);
+
     // The RING prerecorded lists: stage slot k -> gxfer slot k, the whole slot.
     for (unsigned k = 0; k < ring && SUCCEEDED(h); ++k)
     {
@@ -207,7 +211,8 @@ bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
         if (FAILED(h)) break;
         const UINT64 off = (UINT64)k * slot_bytes;
         if (g_cts != nullptr) g_cl[k]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u);
-        g_cl[k]->CopyBufferRegion(gxfer, off, g_stage, off, slot_bytes);
+        if (mgpu::pack::enc_active()) mgpu::pack::enc_record_copy(g_cl[k], k, gxfer, g_stage);   // PK1
+        else g_cl[k]->CopyBufferRegion(gxfer, off, g_stage, off, slot_bytes);
         if (g_cts != nullptr)
         {
             g_cl[k]->EndQuery(g_cts, D3D12_QUERY_TYPE_TIMESTAMP, k * 2u + 1u);
@@ -268,7 +273,9 @@ bool signal(ID3D12CommandQueue *gq, ID3D12Fence *gfence, unsigned long long f)
         g_last = f;
         return SUCCEEDED(gq->Signal(gfence, f));
     }
-    if (FAILED(g_cq->Wait(g_sf, f))) ++g_fail;
+    ID3D12Fence *ready = g_sf;
+    if (mgpu::pack::enc_active()) { ready = mgpu::pack::enc_run(g_sf, from, f); if (ready == nullptr) { ++g_fail; ready = g_sf; } }   // PK1: pack first, then move
+    if (FAILED(g_cq->Wait(ready, f))) ++g_fail;
     mgpu::latsplit::sig(f, g_sf, gfence);   // R402: the time of this hand-over; nothing else
     ID3D12CommandList *ls[MAX_RING];
     UINT n = 0;

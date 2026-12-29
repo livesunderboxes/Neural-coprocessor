@@ -9531,6 +9531,7 @@ namespace
 
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 payload_bytes = 0, slot_bytes = 0;
+        bool pack_on = false;              // PK1: the colour region holds a packed picture (both halves are up)
         UINT width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
@@ -12104,6 +12105,8 @@ namespace {
         if (s.ds_heap != nullptr) { s.ds_heap->Release(); s.ds_heap = nullptr; }
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
+        mgpu::pack::dec_release();   // PK1: same point, same reason
+        s.pack_on = false;
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
         if (s.vr_pso   != nullptr) { s.vr_pso->Release();   s.vr_pso   = nullptr; }
@@ -15248,12 +15251,13 @@ namespace
         s.tex_in_rest = s.copy_queue ? D3D12_RESOURCE_STATE_COMMON
                                      : D3D12_RESOURCE_STATE_COPY_DEST;
         HRESULT h = make_tex(ndev, s.width, s.height, infmt,
-                             D3D12_RESOURCE_FLAG_NONE,
+                             s.pack_on ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE,   // PK1
                              s.tex_in_rest, &s.tex_in[0]);
         if (SUCCEEDED(h) && s.copy_queue)
             h = make_tex(ndev, s.width, s.height, infmt,
-                         D3D12_RESOURCE_FLAG_NONE,
+                         s.pack_on ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE,   // PK1
                          s.tex_in_rest, &s.tex_in[1]);
+        if (SUCCEEDED(h) && s.pack_on) for (unsigned pi = 0; pi < 2u; ++pi) mgpu::pack::dec_bind(pi, s.tex_in[pi]);   // PK1
         if (SUCCEEDED(h)) s.tex_in_show = s.tex_in[0];
         if (SUCCEEDED(h))
             h = make_tex(ndev, s.width, s.height, nrfmt,
@@ -21845,7 +21849,16 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                                          &s.gfence_share);
         // R333 (StageCopy=1 only): the GPU 0 staging ring + copy queue. Never fails the arm; turns itself
         // off on its own failure. Off: nothing is built, dst() is gxfer, signal() is the old call.
-        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING);
+        // PK1 (PackColor=1 only): the colour region, so the staging module can pack it before it moves it. Decided again
+        // below, once the neural card's half and the copy queue are known to be up.
+        mgpu::pack::geom pk{};
+        pk.w = s.width; pk.h = s.height; pk.pitch = s.fp.Footprint.RowPitch; pk.fmt = s.format;
+        pk.color_off = SEAL_STRIDE;
+        pk.tail_off = ((SEAL_STRIDE + s.payload_bytes + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;   // where the first region after colour starts
+        if (pk.tail_off > s.slot_bytes) pk.tail_off = s.slot_bytes;
+        const bool pk_try = s.copy_queue && !ini_read_srgb_input() && mgpu::pack::wanted();
+        s.pack_on = false;
+        if (SUCCEEDED(h)) (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING, pk_try ? &pk : nullptr);
         mgpu::latsplit::arm();   // R402 (LatSplit=1, read-only): reads its key; nothing is built without it
         // R300h (T1.16a, Gpu0Timers=1 only): GPU 0 timestamps on the game's device. A failure only turns
         // the measurement off. Read from the key here, not from a module configured later (Dom's T1.16 defect).
@@ -22056,6 +22069,19 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                     mgpu::diag::info(cl2);
                 }
             }
+            // PK1: both halves or neither. Nothing has been produced yet, so the staging ring can simply be built again raw.
+            if (SUCCEEDED(h) && mgpu::pack::enc_active())
+            {
+                s.pack_on = s.copy_queue && mgpu::pack::dec_arm(ndev, pk, nr_linear_format(s.format));
+                if (!s.pack_on)
+                {
+                    mgpu::diag::warn("[MGPU][PK1] the unpacking half is not up - PackColor OFF for this run, the raw picture is copied.");
+                    mgpu::stage::release();
+                    (void)mgpu::stage::arm(gdev, gq, s.gxfer, heap_bytes, s.slot_bytes, stream_state::RING);
+                }
+            }
+            else if (SUCCEEDED(h) && pk_try)
+                mgpu::diag::warn("[MGPU][PK1] PackColor=1 but the picture is not packed this run (it needs StageCopy=1 and a 32-bit back buffer).");
         }
         else if (ndev == nullptr) h = E_FAIL;
 
@@ -23271,6 +23297,21 @@ static inline void r338_mvec_source(stream_state &s, unsigned slot, unsigned lon
     ++s.latch_applied;
 }
 
+// PK1. What R258 / R309 read back: this frame's picture as rows of raw pixels. Raw transport: the region itself, as
+// before. Packed: the region holds blocks, so the unpacked picture is laid out the same way. tex_in is in
+// NON_PIXEL_SHADER_RESOURCE at both callers.
+static void pk_probe_copy(stream_state &s, ID3D12Resource *rb, UINT64 slot_off, unsigned ii)
+{
+    if (!s.pack_on) { s.nl->CopyBufferRegion(rb, 0, s.nxfer, slot_off + SEAL_STRIDE, s.payload_bytes); return; }
+    barrier(s.nl, s.tex_in[ii], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+    from.pResource = s.tex_in[ii]; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; from.SubresourceIndex = 0;
+    to.pResource = rb; to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint = s.fp; to.PlacedFootprint.Offset = 0;
+    s.nl->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    barrier(s.nl, s.tex_in[ii], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+}
+
 static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)   // R343 (FIX6): the half is the caller's; key absent it is f & 1
 {
     if (s.cq == nullptr || s.cqf == nullptr || s.cqa[ii] == nullptr ||
@@ -23303,7 +23344,8 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     ud.pResource = s.tex_in[ii];
     ud.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     ud.SubresourceIndex = 0;
-    s.cql[ii]->CopyTextureRegion(&ud, 0, 0, 0, &us, nullptr);
+    if (s.pack_on) mgpu::pack::dec_copy(s.cql[ii], ii, s.nxfer, slot_off, false);   // PK1: the packed bytes; unpacked on the direct queue
+    else s.cql[ii]->CopyTextureRegion(&ud, 0, 0, 0, &us, nullptr);
 
     // ---- WHERE THE ACQUISITION PAYLOAD LANDS (R26a step 2) ----
     //
@@ -25574,8 +25616,12 @@ void stream_poll()
                     ud.pResource = s.tex_in[ii];
                     ud.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                     ud.SubresourceIndex = 0;
-                    s.nl->CopyTextureRegion(&ud, 0, 0, 0, &us, nullptr);
+                    if (s.pack_on) mgpu::pack::dec_copy(s.nl, ii, s.nxfer, slot_off, true);   // PK1
+                    else s.nl->CopyTextureRegion(&ud, 0, 0, 0, &us, nullptr);
                 }
+                // PK1: tex_in rests in COMMON (the copy queue is on) and no copy has touched it: the unpacker writes it and
+                // leaves it where the barrier below would.
+                if (s.pack_on) mgpu::pack::dec_record(s.nl, ii, s.tex_in[ii], f, (unsigned long long)s.ts_freq);
                 // THE BEFORE-STATE, AND WHY IT IS NOT ONE CONSTANT.
                 //   use_cq        : COMMON. The copy queue's submission decayed
                 //                   it there; see stream_cq_submit.
@@ -25585,7 +25631,7 @@ void stream_poll()
                 //                   write state does not decay - so it is
                 //                   genuinely in COPY_DEST by this line,
                 //                   whichever mode the run is in.
-                barrier(s.nl, s.tex_in[ii],
+                if (!s.pack_on) barrier(s.nl, s.tex_in[ii],
                         use_cq ? D3D12_RESOURCE_STATE_COMMON
                                : D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -26114,7 +26160,7 @@ void stream_poll()
                         if (s.vp_rb == nullptr && s.ndev_b) (void)make_buf(s.ndev_b, s.mvec_bytes2, D3D12_HEAP_TYPE_READBACK, &s.vp_rb);
                         if (s.cp_rb[0] && s.cp_rb[1] && s.vp_rb)
                         {
-                            s.nl->CopyBufferRegion(s.cp_rb[0], 0, s.nxfer, slot_off + SEAL_STRIDE, s.payload_bytes);
+                            pk_probe_copy(s, s.cp_rb[0], slot_off, ii);   // PK1: the raw region, or the unpacked picture in the same layout
                             s.cp_stage = 1u;
                             s.x_edge_used = (unsigned)g_mvec_x_edge_req.load(std::memory_order_relaxed);   // R280e
                             s.x_edges_rec = g_mvec_x_edges.load(std::memory_order_relaxed);                  // R280g
@@ -26124,7 +26170,7 @@ void stream_poll()
                     {
                         if (mvec_fresh)
                         {
-                            s.nl->CopyBufferRegion(s.cp_rb[1], 0, s.nxfer, slot_off + SEAL_STRIDE, s.payload_bytes);
+                            pk_probe_copy(s, s.cp_rb[1], slot_off, ii);   // PK1: the raw region, or the unpacked picture in the same layout
                             s.nl->CopyBufferRegion(s.vp_rb, 0, s.nxfer, slot_off + s.mvec_off, s.mvec_bytes2);
                             s.cp_stage = 2u;
                         }

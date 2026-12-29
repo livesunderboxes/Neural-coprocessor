@@ -344,6 +344,25 @@ jobs:
           path: _deploy/
           if-no-files-found: error
 
+  # PK1: the packed colour path end to end on the software device, with the debug layer when it can be installed.
+  pack-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the D3D12 debug layer
+        shell: pwsh
+        continue-on-error: true
+        timeout-minutes: 8
+        run: Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0'
+
+      - name: Build and run
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cl /nologo /std:c++17 /EHsc /O2 /W3 tests\pack_test.cpp src\pack.cpp src\gpu0_stage.cpp /Fe:pack_test.exe /link d3d12.lib dxgi.lib || exit /b 1
+          pack_test.exe
+
   # 0.3.0: the launcher, shipped with everything COPY FILES copies. Its
   # payload\ is this run's mgpu_bridge set (the eight files, the shader under
   # reshade-shaders\Shaders\), and payload\tools\ holds nrcheck for DIAGNOSE.

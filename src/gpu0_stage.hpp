@@ -50,12 +50,15 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include "pack.hpp"   // PK1
+
 namespace mgpu::stage
 {
 // At arm, after gxfer and gfence exist. `ring` is stream_state::RING. Reads the key.
 // True when StageCopy is UP; false when off or when it failed to come up (then off).
 bool arm(ID3D12Device *gdev, ID3D12CommandQueue *gq, ID3D12Resource *gxfer,
-         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring);
+         unsigned long long heap_bytes, unsigned long long slot_bytes, unsigned ring,
+         const mgpu::pack::geom *pack = nullptr);   // PK1: the colour region, when it is to be packed (nullptr: raw)
 
 // One relaxed load.
 bool active();
