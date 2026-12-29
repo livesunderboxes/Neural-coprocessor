@@ -194,10 +194,10 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
     moves m;
     consts c{};
     // PK13: the frame that was shown ahead last, if the model's last evaluate was on that one
-    unsigned back = BACK;
-    if (g_checking && g_for != 0ull && g_for_evals + 1ull == k.evals) for (unsigned i = 0; i < BACK && back == BACK; ++i) if (!g_ticket[(g_turn + i) % BACK].open) back = (g_turn + i) % BACK;
-    if (back < BACK)
+    if (g_checking && g_for != 0ull && g_for_evals + 1ull == k.evals)
     {
+        unsigned back = BACK;                                    // none free: the map learns all the same, only the numbers are not read
+        for (unsigned i = 0; i < BACK && back == BACK; ++i) if (!g_ticket[(g_turn + i) % BACK].open) back = (g_turn + i) % BACK;
         srv(parity, CHECK + 0u, k.before, k.view); srv(parity, CHECK + 1u, k.after, k.view); srv(parity, CHECK + 2u, g_moved, k.view); srv(parity, CHECK + 3u, g_used, DXGI_FORMAT_R8_UNORM); srv(parity, CHECK + 4u, g_used, DXGI_FORMAT_R8_UNORM);
         D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; d.Buffer.NumElements = g_tw * g_th; d.Buffer.StructureByteStride = sizeof(tile); g_dev->CreateUnorderedAccessView(g_tiles, nullptr, &d, cpu(parity, CHECK + 5u));
         uav(parity, CHECK + 6u, g_trust, DXGI_FORMAT_R8_UNORM); uav(parity, CHECK + 7u, g_trust, DXGI_FORMAT_R8_UNORM);
@@ -206,10 +206,14 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
         cl->SetComputeRootSignature(g_rs2); cl->SetPipelineState(g_checker); cl->SetComputeRoot32BitConstants(0, 10, &c, 0); cl->SetComputeRootDescriptorTable(1, gpu(parity, CHECK));
         cl->Dispatch(g_tw, g_th, 1u);
         m.add(k.before, R, k.before_state); m.add(k.after, R, k.after_state); m.add(g_moved, R, U); m.add(g_used, R, U); m.go(cl);
-        m.add(g_tiles, U, D3D12_RESOURCE_STATE_COPY_SOURCE); m.go(cl);
-        cl->CopyBufferRegion(g_back[back], 0, g_tiles, 0, (UINT64)g_tw * g_th * sizeof(tile));
-        m.add(g_tiles, D3D12_RESOURCE_STATE_COPY_SOURCE, U); m.go(cl);
-        g_ticket[back].frame = g_for; g_ticket[back].value = 0ull; g_ticket[back].open = true; g_slot = back; ++g_turn; g_map = true;
+        if (back < BACK)
+        {
+            m.add(g_tiles, U, D3D12_RESOURCE_STATE_COPY_SOURCE); m.go(cl);
+            cl->CopyBufferRegion(g_back[back], 0, g_tiles, 0, (UINT64)g_tw * g_th * sizeof(tile));
+            m.add(g_tiles, D3D12_RESOURCE_STATE_COPY_SOURCE, U); m.go(cl);
+            g_ticket[back].frame = g_for; g_ticket[back].value = 0ull; g_ticket[back].open = true; g_slot = back;
+        }
+        ++g_turn; g_map = true;
     }
     const bool lean = g_want_trust && g_map;
     g_last_evals = k.evals;
