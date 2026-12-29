@@ -2,6 +2,7 @@
 //   cl /std:c++17 /EHsc /O2 /I src tests\lane_dump_test.cpp src\lane_dump.cpp d3d12.lib dxgi.lib
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <cstdio>
 #include <vector>
