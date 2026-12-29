@@ -11,7 +11,7 @@
 namespace mgpu::diag { void info(const char *l) { printf("  %s\n", l); } void warn(const char *l) { info(l); } void error(const char *l) { info(l); } }
 static int bad = 0;
 static void check(bool ok, const char *what) { printf("%s %s\n", ok ? "ok  " : "FAIL", what); if (!ok) ++bad; }
-template <class T> static T *need(HRESULT h, T *p, const char *what) { if (FAILED(h) || p == nullptr) { printf("FAIL %s 0x%08X\n", what, (unsigned)h); exit(1); } return p; }
+template <class T> static T *need(HRESULT h, T *const &p, const char *what) { if (FAILED(h) || p == nullptr) { printf("FAIL %s 0x%08X\n", what, (unsigned)h); exit(1); } return p; }
 int main()
 {
     ID3D12Debug *dbg = nullptr; if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
