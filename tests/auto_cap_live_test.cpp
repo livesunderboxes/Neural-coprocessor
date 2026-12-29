@@ -5,6 +5,7 @@
 #include <d3d12.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -56,5 +57,23 @@ int main()
     neural = true; Sleep(2500); live = false; t0 = ms(); mgpu::autocap::release(); check(ms() - t0 < 700, "teardown returns while the game is running"); check(fence.refs == 1u, "and gives the fence back");
     live = true; mgpu::autocap::arm(); Sleep(2500); f0 = frames; Sleep(1500); check(frames - f0 > 20u, "a second start works");
     stop = true; game.join(); card.join(); nr.join(); mgpu::autocap::release();
+
+    {   // PK9: the same game with a thread that steps the world. The markers move the hold there, a present without a number moves it back,
+        // and a teardown lets a held step go.
+        fake_fence fe; std::atomic<bool> end{false}, marks{true}; std::atomic<unsigned long long> shown{0}, made{0}; std::atomic<double> pres{0.0}, stepw{0.0}; gpu.clear(); stop = false;
+        std::mutex hm; std::condition_variable hc; unsigned long long ready = 0, taken = 0; bool full = false;
+        mgpu::autocap::arm();
+        std::thread step([&] { unsigned long long id = 1000; while (!end) { ++id; const double a = ms(); if (marks) mgpu::autocap::tick(id); const double w = ms() - a; if (w > stepw) stepw = w; wait(ms() + 14); std::unique_lock<std::mutex> l(hm); hc.wait(l, [&] { return !full || end; }); ready = id; full = true; hc.notify_all(); } });
+        std::thread show([&] { unsigned long long f = 0; double free = 0; while (!end) { { std::unique_lock<std::mutex> l(hm); hc.wait(l, [&] { return full || end; }); taken = ready; full = false; hc.notify_all(); } const double a = ms(); free = free > a ? free + 16 : a + 16; ++f; wait(a + 1); { std::lock_guard<std::mutex> l(qm); gpu.push_back({ f, free + 2 }); }
+            if (marks) mgpu::autocap::presenting(taken); mgpu::autocap::announced(f, &fe); const double h = ms(); mgpu::autocap::hold(); const double w = ms() - h; if (w > pres) pres = w; ++shown; } });
+        std::thread card2([&] { while (!end) { std::pair<unsigned long long, double> n{ 0, 0 }; { std::lock_guard<std::mutex> l(qm); if (!gpu.empty()) { n = gpu.front(); gpu.erase(gpu.begin()); } } if (n.first) { wait(n.second); fe.Signal(n.first); } else std::this_thread::sleep_for(std::chrono::microseconds(300)); } });
+        std::thread nr2([&] { unsigned long long last = 0; while (!end) { const unsigned long long a = fe.GetCompletedValue(); if (a <= last) { std::this_thread::sleep_for(std::chrono::microseconds(300)); continue; } last = a; mgpu::autocap::began(a, 3.0); wait(ms() + 25); mgpu::autocap::ended(a); ++made; } });
+        Sleep(3000); pres = 0.0; stepw = 0.0; unsigned long long s0 = shown, m0 = made; double b0 = ms(); Sleep(4000); double e = ms() - b0; const double sf = (double)(shown - s0) * 1000 / e, mf = (double)(made - m0) * 1000 / e;
+        printf("  held at the step: game %.1f fps, neural %.1f fps, longest hold at the step %.1f ms, in Present %.1f ms\n", sf, mf, stepw.load(), pres.load());
+        check(sf < mf * 1.06 && sf > mf * 0.94 && mf > 33.0, "the steps run at the neural card's rate"); check(stepw > 4.0 && pres < 3.0, "the hold is at the step, not in Present");
+        marks = false; Sleep(1500); pres = 0.0; Sleep(1500); printf("  no markers: longest hold in Present %.1f ms\n", pres.load()); check(pres > 3.0, "without markers the hold goes back to Present");
+        marks = true; Sleep(1500); b0 = ms(); mgpu::autocap::release(); check(ms() - b0 < 700, "teardown returns while a step is held");
+        end = true; hc.notify_all(); step.join(); show.join(); card2.join(); nr2.join(); mgpu::autocap::release();
+    }
     printf(bad ? "%d FAILED\n" : "RESULT: all good\n", bad); return bad != 0;
 }

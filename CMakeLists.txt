@@ -62,6 +62,7 @@ add_library(mgpu_bridge SHARED
     src/gpu0_stage.cpp
     src/cpu_place.cpp             # PK8: CpuFirst - our waiting threads on the fast cores (off by default); one read-only line either way
     src/lane_dump.cpp             # PK4: LaneDump=N - samples of the depth and vector lanes, a development aid (off by default)
+    src/tick_hook.cpp             # PK9: FrameCapTick=1 - the automatic cap holds where the game starts a step (off by default). A stub unless SafetyHook
     src/auto_cap.cpp              # PK3: FrameCapAuto=1 - the game starts a frame when the neural card is nearly ready for it (off by default)
     src/lanes.cpp                 # PK5: depth and vectors packed 4:1 across the bus (PackLanes; off by default)
     src/pack.cpp                  # PK1: the picture packed 4:1 across the bus (PackColor; off by default)
@@ -257,7 +258,7 @@ if(_mgpu_sh_ok)
     target_include_directories(mgpu_bridge PRIVATE "${_mgpu_sh_inc}" "${_mgpu_sh_zinc}")
     target_compile_definitions(mgpu_bridge PRIVATE MGPU_ALT_HOOKS=1 ZYDIS_STATIC_BUILD)
     if (MSVC)
-        set_source_files_properties("${_mgpu_sh_safetyhook_cpp}" src/alt_ngx_hook.cpp src/alt_ffx_hook.cpp
+        set_source_files_properties("${_mgpu_sh_safetyhook_cpp}" src/alt_ngx_hook.cpp src/alt_ffx_hook.cpp src/tick_hook.cpp
             PROPERTIES COMPILE_OPTIONS "/std:c++latest")
     endif()
     message(STATUS "MGPU: alternative NGX route ENABLED - SafetyHook ${MGPU_SAFETYHOOK_TAG} at ${_mgpu_sh_inc} (the pinned official release; R389)")

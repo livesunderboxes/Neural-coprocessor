@@ -110,6 +110,88 @@ struct controller
     }
 };
 
+// PK9 - FrameCapTick=1: the same decision, taken where the game starts a STEP and not where it shows a frame.
+//
+// A frame passes through three threads: the step that reads the input and moves the world, the one that records it, the one
+// that shows it. A game held in Present has read the input of the next two frames already; they wait behind the held one,
+// and the hold is added to their age. Measured 2026-12-29 (5120x2160, the neural card the limit): 65 ms from input to the
+// game's card being done, against 42 - 47 ms when nothing waits. A game with Reflex announces each step to NVIDIA's driver,
+// with a number that its present carries too (tick_hook.cpp). That call is the place to hold it.
+struct tick_gate
+{
+    static const unsigned N = 64u;
+    static const unsigned WARM = 12u;        // frames in a row whose step is known before it takes over
+    static constexpr double GRACE = 8.0;     // ms, rule 2 below
+
+    struct step { unsigned long long id = 0ull, seq = 0ull; double t = 0.0; };
+    struct born { unsigned long long f = 0ull; double t = 0.0; };
+    step steps[N]; born of[N];
+    unsigned long long seq = 0ull, newest = 0ull;          // steps so far; the number of the last one
+    unsigned long long F = 0ull, shown_seq = 0ull;         // the frame announced last, and which step it was
+    double lead = 0.0, miss = 1.0;                         // from the start of a step to its frame being across the link
+    unsigned lead_n = 0u, row = 0u;                        // row: frames in a row with a known step
+
+    void reset() { *this = tick_gate{}; }
+
+    bool again(unsigned long long id) const { return seq != 0ull && id == newest; }
+    const step *find(unsigned long long id) const { const step &s = steps[id % N]; return s.seq != 0ull && s.id == id ? &s : nullptr; }
+
+    // the game may start step `id` from t on
+    void released(unsigned long long id, double t) { step &s = steps[id % N]; s.id = id; s.seq = ++seq; s.t = t; newest = id; }
+
+    // frame f was announced; the present before it carried step `id`
+    void announced(unsigned long long f, unsigned long long id)
+    {
+        const step *s = find(id);
+        if (f == F && s != nullptr) { if (s->seq > shown_seq) shown_seq = s->seq; return; }   // shown again without a new frame
+        if (s == nullptr || s->seq <= shown_seq) { row = 0u; F = f; return; }     // a present without a step of its own
+        born &b = of[f % N]; b.f = f; b.t = s->t; F = f; shown_seq = s->seq; if (row < 1000000u) ++row;
+    }
+
+    double age(unsigned long long f, double t) const { const born &b = of[f % N]; return f != 0ull && b.f == f ? t - b.t : -1.0; }
+
+    void arrived(unsigned long long f, double t)
+    {
+        const double l = age(f, t);
+        if (l <= 0.0 || l > 300.0) return;
+        if (lead_n == 0u) lead = l;
+        else { miss += 0.08 * (std::fabs(l - lead) - miss); lead += (lead_n < WARM ? 0.3 : 0.12) * (l - lead); }
+        if (lead_n < 1000000u) ++lead_n;
+    }
+
+    // It decides, and Present no longer holds: the steps are known, and the last one is not older than a stall.
+    bool ready(double t) const { return row >= WARM && lead_n >= WARM && seq != 0ull && t - steps[newest % N].t < 500.0; }
+
+    double slack() const { const double s = 1.25 * miss; return s < 1.0 ? 1.0 : s > 5.0 ? 5.0 : s; }
+
+    // It is t now: when may the game start its next step? A time <= t means now.
+    double due(const controller &c, double t) const
+    {
+        if (c.work_n < controller::WARM || F == 0ull || t - c.last_event > 400.0) return t;
+        const unsigned long long k = F + (seq - shown_seq) + 1ull;                       // the frame this step will become
+        auto when = [&](unsigned long long j) -> double                                  // frame j across the link: known, or expected
+        {
+            if (controller::has(c.arr, j)) return c.arr[j % controller::N].t;
+            double a = t;
+            if (j <= F) { if (of[j % N].f == j) a = of[j % N].t + lead; }
+            else for (unsigned i = 0u; i < N; ++i) if (steps[i].seq == shown_seq + (j - F)) { a = steps[i].t + lead; break; }
+            return a < t ? t : a;
+        };
+        // Rule 1, the neural card is the limit: land just before it is free.
+        double free = c.busy ? c.began_at + c.work : c.ended_at;
+        if (free < t && c.busy) free = t;
+        unsigned long long j = c.cur + 1ull;
+        if (k >= 3ull && j < k - 2ull) j = k - 2ull;                                     // the older ones will be passed over
+        for (; j < k; ++j) { const double a = when(j); free = (free + c.turn > a ? free + c.turn : a) + c.work; }
+        double at = free + c.turn - c.copy - 1.5 - slack() - lead;
+        // Rule 2, the game's card is the limit: never more than two frames under way. Reflex does better where it can;
+        // GRACE leaves it room, so that the card is not left without work.
+        if (k >= 3ull) { const double b = when(k - 2ull) - GRACE; if (b > at) at = b; }
+        const double top = t + 2.0 * (c.work + c.turn);
+        return at < t ? t : at > top ? top : at;
+    }
+};
+
 }
 
 #if defined(_WIN32)
@@ -128,5 +210,10 @@ void hold();                                                     // the game's t
 void began(unsigned long long f, double copy_ms);                // bridge thread: frame f was submitted to the neural card
 void ended(unsigned long long f);                                // bridge thread: and is finished
 void release();                                                  // where the stream is torn down
+// PK9 (FrameCapTick=1 beside FrameCapAuto=1). Called by tick_hook.cpp on the game's threads, from the game's own Reflex
+// markers. tick() returns when the game may start that step; from the moment twelve frames in a row are matched to their
+// steps, hold() no longer holds. Where the game sends no markers nothing changes.
+void tick(unsigned long long id);                                // the game's step thread: step `id` is about to start
+void presenting(unsigned long long id);                          // the game's present thread: the present that follows carries step `id`
 }
 #endif
