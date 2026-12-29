@@ -91,6 +91,24 @@ int main()
         const unsigned long long at = f; next(b1, a1, 2); check(!A::collect(done, m), "an evaluate in between: nothing is compared"); next(b1, a1, 1); check(A::collect(done, m) && m.frame == at + 1, "and then again");
         next(b0, a0, 1); check(A::collect(done, m) && m.stale > .02f && m.shown < .3f, "a picture shown ahead that was another frame is found out"); printf("  another frame: %.5f, right %.1f%%\n", m.stale, 100 * m.shown); next(b1, a1, 1); check(A::collect(done, m) && m.stale < .0015f, "and only that one");
         for (int i = 0; i < 9; ++i) { k.evals += 1; (void)A::record(cl, k, tB, tm, 0, 0, i & 1); go(); } next(b1, a1, 1); next(b1, a1, 1); check(A::collect(done, m), "lists that were never sent do not use the read-backs up");
+        {   // PK15: a trail in the dark. Something a shade lighter than the wall stood there and is gone; the model had lit it up
+            std::vector<unsigned> wall((size_t)W * H, pk(.10f, .10f, .10f)), sa((size_t)w * h), oa(sa), sb((size_t)w * h, pk(.10f, .10f, .10f)); std::vector<float> dn((size_t)320 * 160, .010f), dw(dn);
+            auto there = [](unsigned x, unsigned ww) { return x * 4 >= ww && x * 2 < ww; };
+            for (unsigned y = 0; y < h; ++y) for (unsigned x = 0; x < w; ++x) { const bool o = there(x, w); sa[(size_t)y * w + x] = o ? pk(.12f, .12f, .12f) : pk(.10f, .10f, .10f); oa[(size_t)y * w + x] = o ? pk(.30f, .30f, .30f) : pk(.11f, .11f, .11f); }
+            for (unsigned y = 0; y < 160; ++y) for (unsigned x = 0; x < 320; ++x) if (there(x, 320)) dw[(size_t)y * 320 + x] = .030f;
+            auto bits = [](const std::vector<float> &f) { std::vector<unsigned> u(f.size()); memcpy(u.data(), f.data(), f.size() * 4); return u; };
+            ID3D12Resource *tw = tex(W, H, F, wall, R), *ba = tex(w, h, F, sa, R), *aa = tex(w, h, F, oa, U), *now = tex(320, 160, DXGI_FORMAT_R32_FLOAT, bits(dn), R), *was = tex(320, 160, DXGI_FORMAT_R32_FLOAT, bits(dw), R); ID3D12Resource *const keep = tB; tB = tw; (void)sb;
+            auto trail = [&](ID3D12Resource *d0, ID3D12Resource *d1) { k.depth = d0; k.depth_was = d1; k.mvec_was = tm; next(ba, aa, 2); const auto o = read(A::out(), U); double e = 0; unsigned n = 0; for (unsigned y = 64; y < 192; ++y) for (unsigned x = 0; x < W; ++x) if (there(x, W)) { e += un(o[(size_t)y * W + x], 0) - .10; ++n; } return e / n; };
+            const double plain = trail(nullptr, nullptr), seen = trail(now, was), same = trail(now, now); k.depth = k.depth_was = k.mvec_was = nullptr; tB = keep;
+            printf("  a trail in the dark: %.3f too light without depth, %.3f with it\n", plain, seen); check(plain > .12, "without depth it is taken for the wall"); check(seen < .02, "with depth nothing of it stays"); check(same > .12, "and where nothing was hidden nothing is taken away");
+            next(b1, a1, 1); while (A::collect(done, m)) {}
+            // the camera's way, and vectors of the frame before: only that the lists are right (the debug layer) and the numbers sound
+            k.depth = now; k.depth_was = was; k.mvec_was = still; next(b1, a1, 1); check(A::collect(done, m) && m.moved > .9f && m.lag_size > 0.f && fabsf(m.lag / m.lag_size) < .06f, "a model without a memory does not lag"); printf("  moved %.2f, lag %.4f\n", m.moved, m.lag / m.lag_size); k.depth = k.depth_was = k.mvec_was = nullptr;
+            A::scale_trial t; A::match v; v.moved = .9f; v.lag_size = 1.f; unsigned turns[2] = {}, frames = 0; bool said = false;
+            while (!said && frames < 5000) { const unsigned arm = t.next(); ++frames; ++turns[arm]; v.lag = arm ? -.002f : .088f; if (t.settled()) said = t.add(arm, v); } check(said && t.pick && turns[0] > 900 && turns[1] > 900 && frames < 2600 && t.next() == 1u, "the scale with which the memory does not lag is taken");
+            A::scale_trial u; for (frames = 0, said = false; !said && frames < 5000; ++frames) { const unsigned arm = u.next(); v.lag = arm ? -.098f : -.002f; if (u.settled()) said = u.add(arm, v); } check(said && !u.pick && u.next() == 0u, "or the game's own stays");
+            A::scale_trial x; for (frames = 0, said = false; !said && frames < 5000; ++frames) { const unsigned arm = x.next(); v.lag = arm ? .001f : .004f; if (x.settled()) said = x.add(arm, v); } check(said && !x.pick, "and it does when nothing lags"); v.moved = .1f; A::scale_trial z; for (frames = 0; frames < 5000; ++frames) if (z.add(z.next(), v)) ++bad; check(!z.over, "a still picture settles nothing");
+        }
         tm = still; A::tally t; m = A::match{}; m.change = .001f; check(!t.add(m) && t.n == 0, "a still frame does not count"); m.change = .05f; m.shown = .8f; m.plain = .7f; for (unsigned i = 1; i < A::tally::WINDOW; ++i) if (t.add(m)) ++bad; check(t.add(m) && t.helps(), "a full window, and the map helps"); t.clear(); m.shown = .6f; t.add(m); check(!t.helps(), "or does not");
     }
     mgpu::ahead::release(); check(!mgpu::ahead::up(), "release()");

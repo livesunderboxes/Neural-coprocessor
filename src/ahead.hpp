@@ -48,6 +48,10 @@ struct kit
     DXGI_FORMAT raw = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN;
     float gain = 1.0f, sharp = 0.0f, color = 0.9f;
     unsigned long long evals = 0ull;                   // PK13: evaluates of the pass so far, the frame's own among them
+    // PK15, each may be missing. All in NON_PIXEL_SHADER_RESOURCE for the call; one over the distance, or one less that (inverted = false)
+    ID3D12Resource *depth = nullptr, *depth_was = nullptr;   // this frame's, and that of the frame the change belongs to
+    ID3D12Resource *mvec_was = nullptr;                      // the vectors that frame was given, one game frame long as this frame's are
+    bool inverted = true;
 };
 
 bool up();
@@ -61,9 +65,10 @@ ID3D12Resource *out();                                 // the picture, UNORDERED
 void release();
 
 // ---- PK13 ----
-struct match { unsigned long long frame = 0ull; float shown = 0.0f, plain = 0.0f, change = 0.0f, poor = 0.0f, stale = 0.0f; };
+struct match { unsigned long long frame = 0ull; float shown = 0.0f, plain = 0.0f, change = 0.0f, poor = 0.0f, stale = 0.0f; float moved = 0.0f, lag = 0.0f, lag_size = 0.0f; };
 // shown: the share of the model's change that was on screen right, 0 to 1. plain: the same had the map not been used.
 // change: the change itself, a mean of 0 to 1. poor: the share of the picture where less than half was right.
+// moved, lag, lag_size (PK15): the share of the picture that moved, and the two sums of the test for a memory that lags (ahead_kernel.hpp).
 // stale (PK14): how far the picture shown ahead was from the one the model was given, before any change. 0, or it was another frame.
 
 void check(bool on, bool trust);                       // before create()
@@ -84,5 +89,27 @@ struct tally
     }
     bool helps() const { return shown >= plain; }
     void clear() { *this = tally{}; }
+};
+
+// PK15 - NrMvTrial=1. Vectors come in pixels of the size the game renders at; the model works on a larger picture. Whether its own scale means
+// pixels of the vectors or of the picture is written nowhere, and with the wrong one its memory lands short by the ratio of the two. So both
+// are tried in turn, and the test above says with which the memory lags less. Without a clear answer the game's own number stays.
+struct scale_trial
+{
+    static const unsigned TURN = 240u, SETTLE = 40u, ENOUGH = 900u;
+    double lag[2] = {}, size[2] = {}; unsigned n[2] = {}, frame = 0u, arm = 0u; bool over = false, pick = false;
+    unsigned next() { if (!over && ++frame >= TURN) { frame = 0u; arm ^= 1u; } return over ? (pick ? 1u : 0u) : arm; }   // for the evaluate about to be recorded
+    bool settled() const { return frame >= SETTLE; }
+    double of(unsigned a) const { return size[a] > 0.0 ? lag[a] / size[a] : 0.0; }
+    // true once: the answer is there
+    bool add(unsigned a, const match &m)
+    {
+        if (over || m.moved < 0.25f) return false;
+        lag[a & 1u] += m.lag; size[a & 1u] += m.lag_size; ++n[a & 1u];
+        if (n[0] < ENOUGH || n[1] < ENOUGH) return false;
+        const double x = of(0) < 0 ? -of(0) : of(0), y = of(1) < 0 ? -of(1) : of(1);
+        over = true; pick = x > 0.01 && y < 0.6 * x;
+        return true;
+    }
 };
 }

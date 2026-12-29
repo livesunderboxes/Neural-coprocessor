@@ -9547,6 +9547,9 @@ namespace
         bool ahead_check = false, ahead_trust = false;
         unsigned long long unpacked_f = 0ull;   // PK14: the frame the textures of its parity hold already, before its own list runs
         unsigned ahead_stale = 0u;              // PK14: pictures shown ahead that were not the frame they were meant to be
+        unsigned long long pk_depth_f[2] = {}, pk_mvec_f[2] = {}, pk_prev_f = 0ull, pk_prev_evals = 0ull;   // PK15: which frame's depth and vectors each parity holds, and the frame before
+        mgpu::ahead::scale_trial nr_mv;         // PK15: NrMvTrial=1
+        bool nr_mv_on = false; float nr_mv_x = 1.0f, nr_mv_y = 1.0f; unsigned char nr_mv_arm[16] = {};      // [f % 16]: the scale that frame's evaluate was given, 2 = just changed
         bool ahead_said = false;
         bool send_first = false;           // PK8 (SubmitEarly=1): the evaluate is submitted before frame generation is recorded
         bool lanes_on = false;             // PK5: the depth region holds depth and vectors packed together (both halves are up)
@@ -21929,6 +21932,16 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.ahead_n = s.ahead_not = 0ull; s.ahead_said = false;
         s.ahead_t = mgpu::ahead::tally{};   // PK13
         s.unpacked_f = 0ull; s.ahead_stale = 0u;   // PK14
+        s.pk_depth_f[0] = s.pk_depth_f[1] = s.pk_mvec_f[0] = s.pk_mvec_f[1] = s.pk_prev_f = s.pk_prev_evals = 0ull;   // PK15
+        s.nr_mv = mgpu::ahead::scale_trial{}; s.nr_mv_x = s.nr_mv_y = 1.0f;
+        s.nr_mv_on = s.ahead_check && ini_read_sr_int("NrMvTrial", 0, 0, 1) == 1 && s.mvec_w != 0u && s.mvec_h != 0u && s.width > s.mvec_w + s.mvec_w / 20u;
+        if (s.nr_mv_on)
+        {
+            s.nr_mv_x = (float)s.width / (float)s.mvec_w; s.nr_mv_y = (float)s.height / (float)s.mvec_h;
+            char tl[300];
+            snprintf(tl, sizeof tl, "[MGPU][PK15] NrMvTrial=1: vectors %ux%u, picture %ux%u. The model is given the game's own vector scale and %.3f times that in turn until it is clear with which its memory lags less.", s.mvec_w, s.mvec_h, s.width, s.height, s.nr_mv_x);
+            mgpu::diag::info(tl);
+        }
         s.ahead_check = s.ahead_on && ini_read_sr_int("AheadCheck", 0, 0, 1) == 1; s.ahead_trust = s.ahead_check && ini_read_sr_int("AheadTrust", 0, 0, 1) == 1;
         mgpu::ahead::check(s.ahead_check, s.ahead_trust);
         if (s.ahead_check) mgpu::diag::info(s.ahead_trust ? "[MGPU][PK13] AheadCheck=1, AheadTrust=1: every picture shown ahead is compared with what the model then made of it, and where the moved change keeps missing less of it is used."
@@ -24960,6 +24973,13 @@ static void pk13_read(stream_state &s)
     }
     auto mille = [](float v) { return (unsigned)(v * 1000.0f + 0.5f); };
     if (m.change >= 0.002f) mgpu::live::mark(mgpu::live::MATCHED, m.frame, mille(m.shown) | mille(m.plain) << 16);
+    if (s.nr_mv_on && !s.nr_mv.over && s.nr_mv_arm[m.frame % 16ull] < 2u && s.nr_mv.add(s.nr_mv_arm[m.frame % 16ull], m))
+    {   // PK15
+        char tl[400];
+        snprintf(tl, sizeof tl, "[MGPU][PK15] NrMvTrial: the model's memory lags by %.4f with the game's vector scale and by %.4f with %.3f times that (%u and %u frames in motion; 0 is where it belongs). %s",
+                 s.nr_mv.of(0u), s.nr_mv.of(1u), s.nr_mv_x, s.nr_mv.n[0], s.nr_mv.n[1], s.nr_mv.pick ? "The larger scale is used from now on." : "The game's own stays.");
+        mgpu::diag::info(tl);
+    }
     if (!s.ahead_t.add(m)) return;
     const mgpu::ahead::tally &t = s.ahead_t;
     const double n = (double)t.n; const bool stop = s.ahead_trust && !t.helps();
@@ -25012,10 +25032,20 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     barrier(cl, s.tex_in[ii], C, R);
     if (mv != nullptr) barrier(cl, mv, C, R);
     if (dp != nullptr) barrier(cl, dp, C, R);
+    // PK15: the frame before lies in the other pair, as long as nothing else has been written there: with PackLanes=1 only its own unpacking is
+    const bool follows = s.lanes_on && s.pk_prev_f != 0ull && s.pk_prev_evals + 1ull == k.evals;
+    ID3D12Resource *const dw = follows && dp != nullptr && s.pk_depth_f[ii ^ 1u] == s.pk_prev_f ? s.tex_depth[ii ^ 1u] : nullptr;
+    ID3D12Resource *const mw = follows && el < 1.5f && s.pk_mvec_f[ii ^ 1u] == s.pk_prev_f ? s.tex_mvec_r[ii ^ 1u] : nullptr;
+    if (dw != nullptr) barrier(cl, dw, C, R);
+    if (mw != nullptr) barrier(cl, mw, C, R);
+    k.depth = dw != nullptr ? dp : nullptr; k.depth_was = dw; k.mvec_was = mw; k.inverted = s.depth_inverted != 0;
+    s.pk_depth_f[ii] = dp != nullptr ? f : 0ull; s.pk_mvec_f[ii] = mv != nullptr && el < 1.5f ? f : 0ull; s.pk_prev_f = f; s.pk_prev_evals = k.evals;
     float ux = 0.0f, uy = 0.0f;
     mgpu::fg::vector_unit(ux, uy);
     const bool made = mgpu::ahead::record(cl, k, s.tex_in[ii], mv, ux * el, uy * el, ii);
     if (made) mgpu::fg::record(cl, mgpu::ahead::out(), mv, dp, el, f);
+    if (mw != nullptr) barrier(cl, mw, R, C);
+    if (dw != nullptr) barrier(cl, dw, R, C);
     if (dp != nullptr) barrier(cl, dp, R, C);
     if (mv != nullptr) barrier(cl, mv, R, C);
     barrier(cl, s.tex_in[ii], R, C);
@@ -27425,8 +27455,15 @@ void stream_poll()
                         // 1.0 otherwise). With a thinned frame before this one
                         // mv_el is 2 and the product is one rendered step.
                         const float mv_k = cv_here ? 1.0f : ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac;   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single
-                        s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k);
-                        s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k);
+                        float mv_px = 1.0f, mv_py = 1.0f;
+                        if (s.nr_mv_on && pi == 0 && sk == 0)
+                        {   // PK15
+                            const unsigned arm = s.nr_mv.over || (s.ahead_on && s.lanes_on) ? s.nr_mv.next() : 0u;   // nothing to judge by: the game's own
+                            if (arm == 1u) { mv_px = s.nr_mv_x; mv_py = s.nr_mv_y; }
+                            s.nr_mv_arm[f % 16ull] = (unsigned char)(s.nr_mv.settled() ? arm : 2u);
+                        }
+                        s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k * mv_px);
+                        s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k * mv_py);
                         if (jout.apply)   // R300a7 (JitterSlot=1 only): the SLOT delta replaces R104's for this evaluate
                         {
                             s.nr_params->Set("DLSSNR.MVecOffsetX", jout.ox);

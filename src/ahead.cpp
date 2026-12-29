@@ -2,6 +2,7 @@
 #include "ahead.hpp"
 #include "ahead_kernel.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -18,22 +19,38 @@ ID3D12DescriptorHeap *g_heap = nullptr;
 ID3D12Resource *g_now = nullptr, *g_moved = nullptr, *g_out = nullptr;   // all rest UNORDERED_ACCESS
 UINT g_inc = 0;
 unsigned g_ww = 0, g_wh = 0;
-const UINT SLOTS = 26u;                        // per parity: downsample 0..4, resolve 5..9, then with a signature of their own the move 10..17 and the check 18..25
-const UINT MOVE = 10u, CHECK = 18u;            // SRVs at +0..+4, UAVs at +5..+7
-ID3D12RootSignature *g_rs2 = nullptr;          // ten constants, a table of 5 SRVs and 3 UAVs
+const UINT SLOTS = 34u;                        // per parity: downsample 0..4, resolve 5..9, then with a signature of their own the move 10..21 and the check 22..33
+const UINT MOVE = 10u, CHECK = 22u, UAVS = 9u;  // nine SRVs, then at +UAVS three UAVs
+ID3D12RootSignature *g_rs2 = nullptr;          // twelve constants, a table of 9 SRVs and 3 UAVs
 // PK13
 ID3D12PipelineState *g_checker = nullptr;
 ID3D12Resource *g_used = nullptr, *g_trust = nullptr, *g_tiles = nullptr;   // rest UNORDERED_ACCESS
 const unsigned BACK = 4u;
 ID3D12Resource *g_back[BACK] = {};
 struct ticket { unsigned long long frame = 0ull, value = 0ull; bool open = false; } g_ticket[BACK];
-struct tile { float same, size, off, offAll, change, n, stale, pad; };
+struct tile { float same, size, off, offAll, change, n, stale, moved, lag, lagSize, advance, depth; };
+float g_advance = 0.0f;                        // PK15: how far the camera came forward from one frame to the next, in one over depth
 unsigned g_tw = 0, g_th = 0, g_turn = 0, g_slot = BACK;            // g_slot: the read-back this record() wrote to, BACK = none
 unsigned long long g_for = 0ull, g_for_evals = 0ull, g_last_evals = 0ull;   // the frame in g_moved, and the pass's count when it was made
 bool g_want_check = false, g_want_trust = false, g_checking = false, g_map = false;
 
 struct consts { unsigned a[4]; float f[2]; unsigned b; float c; unsigned d[2]; };   // ten values, as residual.cpp's consts_t lays them out
 static_assert(sizeof(consts) == 40, "ten 32-bit values");
+struct consts2 { unsigned a[4]; float f[4]; unsigned b[4]; };
+DXGI_FORMAT depth_view(ID3D12Resource *r)
+{
+    switch (r != nullptr ? r->GetDesc().Format : DXGI_FORMAT_UNKNOWN)
+    {
+    case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_UNORM;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+DXGI_FORMAT mvec_view(ID3D12Resource *r)
+{
+    const DXGI_FORMAT f = r != nullptr ? r->GetDesc().Format : DXGI_FORMAT_UNKNOWN;
+    return f == DXGI_FORMAT_R16G16_TYPELESS || f == DXGI_FORMAT_R16G16_FLOAT ? DXGI_FORMAT_R16G16_FLOAT : f == DXGI_FORMAT_R32G32_FLOAT || f == DXGI_FORMAT_R16G16B16A16_FLOAT ? f : DXGI_FORMAT_UNKNOWN;
+}
 
 HRESULT texture(ID3D12Device *dev, unsigned w, unsigned h, DXGI_FORMAT fmt, ID3D12Resource **o)
 {
@@ -92,16 +109,18 @@ bool collect(bool (*done)(unsigned long long), match &m)
     g_ticket[best].open = false;
     const tile *t = nullptr; const D3D12_RANGE rd{ 0, (SIZE_T)g_tw * g_th * sizeof(tile) }, none{ 0, 0 };
     if (FAILED(g_back[best]->Map(0, &rd, (void **)&t)) || t == nullptr) return false;
-    double off = 0.0, all = 0.0, ch = 0.0, n = 0.0, st = 0.0; unsigned poor = 0u, counted = 0u;
+    double off = 0.0, all = 0.0, ch = 0.0, n = 0.0, st = 0.0; unsigned poor = 0u, counted = 0u; double mo = 0.0, la = 0.0, ls = 0.0; static float step[4096]; unsigned steps = 0u;
     for (unsigned i = 0; i < g_tw * g_th; ++i)
     {
-        off += t[i].off; all += t[i].offAll; ch += t[i].change; n += t[i].n; st += t[i].stale;
+        off += t[i].off; all += t[i].offAll; ch += t[i].change; n += t[i].n; st += t[i].stale; mo += t[i].moved; la += t[i].lag; ls += t[i].lagSize;
+        if (t[i].depth > 0.0f && steps < 4096u && t[i].advance == t[i].advance) step[steps++] = t[i].advance;
         if (t[i].change > 0.004f * t[i].n) { ++counted; if (t[i].off > 0.5f * t[i].change) ++poor; }
     }
     g_back[best]->Unmap(0, &none);
     auto share = [&](double e) { const double s = ch > 0.0 ? 1.0 - e / ch : 0.0; return (float)(s < 0.0 ? 0.0 : s); };
     m.frame = g_ticket[best].frame; m.shown = share(off); m.plain = share(all); m.change = n > 0.0 ? (float)(ch / n) : 0.0f; m.poor = counted != 0u ? (float)poor / (float)counted : 0.0f;
-    m.stale = n > 0.0 ? (float)(st / n) : 0.0f;
+    m.stale = n > 0.0 ? (float)(st / n) : 0.0f; m.moved = n > 0.0 ? (float)(3.0 * mo / n) : 0.0f; m.lag = (float)la; m.lag_size = (float)ls;
+    if (steps >= 64u) { std::nth_element(step, step + steps / 2u, step + steps); g_advance = step[steps / 2u]; } else g_advance = 0.0f;   // the middle one: things that move by themselves do not count
     return m.change == m.change;
 }
 
@@ -119,8 +138,8 @@ bool create(const kit &k, char *why, size_t n)
     g_dev = k.dev; g_rs = k.rs; g_ww = k.ww; g_wh = k.wh;
     HRESULT h = S_OK;
     {
-        D3D12_DESCRIPTOR_RANGE rg[2] = {}; rg[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg[0].NumDescriptors = 5; rg[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rg[1].NumDescriptors = 3; rg[1].OffsetInDescriptorsFromTableStart = 5;
-        D3D12_ROOT_PARAMETER rp[2] = {}; rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants.Num32BitValues = 10;
+        D3D12_DESCRIPTOR_RANGE rg[2] = {}; rg[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rg[0].NumDescriptors = UAVS; rg[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rg[1].NumDescriptors = 3; rg[1].OffsetInDescriptorsFromTableStart = UAVS;
+        D3D12_ROOT_PARAMETER rp[2] = {}; rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; rp[0].Constants.Num32BitValues = 12;
         rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; rp[1].DescriptorTable.NumDescriptorRanges = 2; rp[1].DescriptorTable.pDescriptorRanges = rg;
         D3D12_STATIC_SAMPLER_DESC ss{}; ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR; ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; ss.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER; ss.MaxLOD = D3D12_FLOAT32_MAX;
         D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 2; rd.pParameters = rp; rd.NumStaticSamplers = 1; rd.pStaticSamplers = &ss;
@@ -186,10 +205,14 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
     uav(parity, 4u, g_now, k.view);
     srv(parity, 5u, g_now, k.view); srv(parity, 6u, g_moved, k.view); srv(parity, 7u, now, k.view); srv(parity, 8u, g_now, k.view);
     uav(parity, 9u, g_out, k.view);
+    // PK15: what is missing is looked at nowhere, but every place in a table needs a view
+    const DXGI_FORMAT df = depth_view(k.depth), dw = depth_view(k.depth_was), mp = mvec_view(k.mvec_was);
+    const unsigned deep = df != DXGI_FORMAT_UNKNOWN && dw != DXGI_FORMAT_UNKNOWN ? (k.inverted ? 1u : 2u) : 0u;
+    auto view = [&](unsigned slot, ID3D12Resource *r, DXGI_FORMAT f, bool there) { if (there) srv(parity, slot, r, f); else srv(parity, slot, k.before, k.view); };
     srv(parity, MOVE + 0u, k.before, k.view); srv(parity, MOVE + 1u, k.after, k.view); srv(parity, MOVE + 2u, g_now, k.view);
-    if (mw != 0u) srv(parity, MOVE + 3u, mvec, mf); else srv(parity, MOVE + 3u, k.before, k.view);
-    srv(parity, MOVE + 4u, g_trust, DXGI_FORMAT_R8_UNORM);
-    uav(parity, MOVE + 5u, g_moved, k.view); uav(parity, MOVE + 6u, g_used, DXGI_FORMAT_R8_UNORM); uav(parity, MOVE + 7u, g_used, DXGI_FORMAT_R8_UNORM);
+    view(MOVE + 3u, mvec, mf, mw != 0u); srv(parity, MOVE + 4u, g_trust, DXGI_FORMAT_R8_UNORM);
+    view(MOVE + 5u, k.depth, df, deep != 0u); view(MOVE + 6u, k.depth_was, dw, deep != 0u); view(MOVE + 7u, nullptr, k.view, false); view(MOVE + 8u, nullptr, k.view, false);
+    uav(parity, MOVE + UAVS, g_moved, k.view); uav(parity, MOVE + UAVS + 1u, g_used, DXGI_FORMAT_R8_UNORM); uav(parity, MOVE + UAVS + 2u, g_used, DXGI_FORMAT_R8_UNORM);
     ID3D12DescriptorHeap *const heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     moves m;
@@ -200,11 +223,13 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
         unsigned back = BACK;                                    // none free: the map learns all the same, only the numbers are not read
         for (unsigned i = 0; i < BACK && back == BACK; ++i) if (!g_ticket[(g_turn + i) % BACK].open) back = (g_turn + i) % BACK;
         srv(parity, CHECK + 0u, k.before, k.view); srv(parity, CHECK + 1u, k.after, k.view); srv(parity, CHECK + 2u, g_moved, k.view); srv(parity, CHECK + 3u, g_used, DXGI_FORMAT_R8_UNORM); srv(parity, CHECK + 4u, g_now, k.view);
-        D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; d.Buffer.NumElements = g_tw * g_th; d.Buffer.StructureByteStride = sizeof(tile); g_dev->CreateUnorderedAccessView(g_tiles, nullptr, &d, cpu(parity, CHECK + 5u));
-        uav(parity, CHECK + 6u, g_trust, DXGI_FORMAT_R8_UNORM); uav(parity, CHECK + 7u, g_trust, DXGI_FORMAT_R8_UNORM);
+        view(CHECK + 5u, k.mvec_was, mp, mp != DXGI_FORMAT_UNKNOWN); view(CHECK + 6u, mvec, mf, mw != 0u); view(CHECK + 7u, k.depth, df, deep != 0u); view(CHECK + 8u, k.depth_was, dw, deep != 0u);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC d{}; d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER; d.Buffer.NumElements = g_tw * g_th; d.Buffer.StructureByteStride = sizeof(tile); g_dev->CreateUnorderedAccessView(g_tiles, nullptr, &d, cpu(parity, CHECK + UAVS));
+        uav(parity, CHECK + UAVS + 1u, g_trust, DXGI_FORMAT_R8_UNORM); uav(parity, CHECK + UAVS + 2u, g_trust, DXGI_FORMAT_R8_UNORM);
         m.add(k.before, k.before_state, R); m.add(k.after, k.after_state, R); m.add(g_moved, U, R); m.add(g_used, U, R); m.go(cl); m.add(g_now, U, R); m.go(cl);
-        c.a[0] = k.ww; c.a[1] = k.wh; c.a[2] = g_tw; c.a[3] = g_th; c.f[0] = 0.6f; c.f[1] = 0.25f; c.b = g_turn & 3u;
-        cl->SetComputeRootSignature(g_rs2); cl->SetPipelineState(g_checker); cl->SetComputeRoot32BitConstants(0, 10, &c, 0); cl->SetComputeRootDescriptorTable(1, gpu(parity, CHECK));
+        consts2 e{}; e.a[0] = k.ww; e.a[1] = k.wh; e.a[2] = g_tw; e.a[3] = g_th; e.f[0] = uv_x; e.f[1] = uv_y; e.f[2] = 0.6f; e.f[3] = 0.33f;
+        e.b[0] = g_turn & 3u; e.b[1] = mp != DXGI_FORMAT_UNKNOWN ? 1u : 0u; e.b[2] = deep; e.b[3] = mw != 0u ? 1u : 0u;
+        cl->SetComputeRootSignature(g_rs2); cl->SetPipelineState(g_checker); cl->SetComputeRoot32BitConstants(0, 12, &e, 0); cl->SetComputeRootDescriptorTable(1, gpu(parity, CHECK));
         cl->Dispatch(g_tw, g_th, 1u);
         m.add(k.before, R, k.before_state); m.add(k.after, R, k.after_state); m.add(g_moved, R, U); m.add(g_used, R, U); m.go(cl); m.add(g_now, R, U); m.go(cl);
         if (back < BACK)
@@ -225,9 +250,9 @@ bool record(ID3D12GraphicsCommandList *cl, const kit &k, ID3D12Resource *now, ID
     cl->Dispatch((k.ww + 7u) / 8u, (k.wh + 7u) / 8u, 1u);
     m.add(g_now, U, R); m.add(k.before, k.before_state, R); m.add(k.after, k.after_state, R); m.add(g_trust, U, R); m.go(cl);
 
-    c = {}; c.a[0] = k.ww; c.a[1] = k.wh; c.a[2] = mw; c.a[3] = mh; c.f[0] = uv_x; c.f[1] = uv_y; c.b = mw != 0u ? 1u : 0u; const unsigned on = lean ? 1u : 0u; memcpy(&c.c, &on, 4);   // the move
+    consts2 v{}; v.a[0] = k.ww; v.a[1] = k.wh; v.a[2] = mw; v.a[3] = mh; v.f[0] = uv_x; v.f[1] = uv_y; v.f[2] = g_advance; v.b[0] = mw != 0u ? 1u : 0u; v.b[1] = lean ? 1u : 0u; v.b[2] = deep;   // the move
     cl->SetComputeRootSignature(g_rs2);
-    cl->SetPipelineState(g_move); cl->SetComputeRoot32BitConstants(0, 10, &c, 0); cl->SetComputeRootDescriptorTable(1, gpu(parity, MOVE));
+    cl->SetPipelineState(g_move); cl->SetComputeRoot32BitConstants(0, 12, &v, 0); cl->SetComputeRootDescriptorTable(1, gpu(parity, MOVE));
     cl->Dispatch((k.ww + 7u) / 8u, (k.wh + 7u) / 8u, 1u);
     m.add(g_moved, U, R); m.add(k.before, R, k.before_state); m.add(k.after, R, k.after_state); m.add(g_trust, R, U); m.go(cl);
 
@@ -243,7 +268,7 @@ void release()
 {
     ID3D12Resource **t[6] = { &g_now, &g_moved, &g_out, &g_used, &g_trust, &g_tiles };
     for (unsigned i = 0; i < BACK; ++i) { if (g_back[i] != nullptr) { g_back[i]->Release(); g_back[i] = nullptr; } g_ticket[i] = ticket{}; }
-    g_checking = g_map = false; g_slot = BACK; g_turn = 0u; g_for = g_for_evals = g_last_evals = 0ull;
+    g_checking = g_map = false; g_slot = BACK; g_turn = 0u; g_advance = 0.0f; g_for = g_for_evals = g_last_evals = 0ull;
     if (g_checker != nullptr) { g_checker->Release(); g_checker = nullptr; }
     if (g_rs2 != nullptr) { g_rs2->Release(); g_rs2 = nullptr; }
     for (auto **r : t) if (*r != nullptr) { (*r)->Release(); *r = nullptr; }
