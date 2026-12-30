@@ -22175,7 +22175,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                     mgpu::diag::info(cl2);
                 }
             }
-            if (SUCCEEDED(h)) mgpu::jobs::arm(s.nq, s.cq_ts_ok ? s.cq : nullptr, ini_read_sr_int("CardTimes", 0, 0, 1) == 1);   // PK18
+            if (SUCCEEDED(h)) mgpu::jobs::arm(s.nq, ini_read_sr_int("CardTimes", 0, 0, 1) == 1);   // PK18
             // PK1: both halves or neither. Nothing has been produced yet, so the staging ring can simply be built again raw.
             // PK5 is decided with it: the two are independent, and one of them failing leaves the other as it is.
             const bool pk_enc = SUCCEEDED(h) && mgpu::pack::enc_active(), lanes_enc = SUCCEEDED(h) && mgpu::lanes::enc_active();
@@ -24160,7 +24160,6 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                                      / (double)s.cq_ts_freq;
                     s.cq_ts_sum += cms;
                     s.ll_copy_ms = cms;   // R343: the latch's copy estimate
-                    mgpu::jobs::copied(mk[1]);   // PK18
                     s.pk4_copy += cms; ++s.pk4_copy_n;   // PK4
                     if (cms < s.cq_ts_min) s.cq_ts_min = cms;
                     if (cms > s.cq_ts_max) s.cq_ts_max = cms;
@@ -25071,7 +25070,7 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     if (mv != nullptr) barrier(cl, mv, R, C);
     barrier(cl, s.tex_in[ii], R, C);
     if (!made) { mgpu::jobs::unmade(mgpu::jobs::AHEAD0, mgpu::jobs::AHEAD0); mgpu::fgahead::cancel(); return no("the vectors are in a format it does not read"); }
-    mgpu::jobs::handed();   // PK18
+    mgpu::jobs::handed(use_cq ? s.cqf : nullptr, f);   // PK18
     const unsigned long long v = mgpu::fgahead::submit(s.cqf, f);
     if (v == 0ull) { mgpu::jobs::unmade(mgpu::jobs::AHEAD0, mgpu::jobs::AHEAD1); mgpu::jobs::unmade(mgpu::jobs::FRAMES1, mgpu::jobs::FRAMES1); }
     mgpu::ahead::sent(f, v);                                                     // PK13
@@ -25983,7 +25982,7 @@ void stream_poll()
                     const D3D12_RESOURCE_STATES C = D3D12_RESOURCE_STATE_COMMON, R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                     ID3D12Resource *const t[3] = { s.pack_on ? s.tex_in[ii] : nullptr, s.lanes_on && depth_here ? s.tex_depth[ii] : nullptr, s.lanes_on && lane_mv ? s.tex_mvec_r[ii] : nullptr };
                     for (ID3D12Resource *r : t) if (r != nullptr) barrier(first, r, R, C);
-                    mgpu::jobs::at(first, mgpu::jobs::UNPACK1); mgpu::jobs::handed();   // PK18
+                    mgpu::jobs::at(first, mgpu::jobs::UNPACK1); mgpu::jobs::handed(use_cq ? s.cqf : nullptr, f);   // PK18
                     if (mgpu::unpackfirst::submit(s.cqf, f))
                     {
                         s.unpacked_f = f;
@@ -28461,7 +28460,7 @@ void stream_poll()
                         {
                             if (use_cq && s.cqf != nullptr) (void)s.nq->Wait(s.cqf, (UINT64)f);
                             ID3D12CommandList *const first[1] = { s.nl };
-                            mgpu::jobs::handed();   // PK18
+                            mgpu::jobs::handed(use_cq ? s.cqf : nullptr, f);   // PK18
                             s.nq->ExecuteCommandLists(1, first);
                             pk8_sent = true;
                             QueryPerformanceCounter(&pk8_t1);
@@ -28600,7 +28599,7 @@ void stream_poll()
             if (mgpu::t119::perf_active()) mgpu::perf::job_recorded();   // R300e1
             if (use_cq && s.cqf != nullptr && !pk8_sent) (void)s.nq->Wait(s.cqf, (UINT64)f);   // PK8: the first half waited
             ID3D12CommandList *const ls[1] = { s.nl };
-            mgpu::jobs::handed();   // PK18
+            mgpu::jobs::handed(use_cq ? s.cqf : nullptr, f);   // PK18
             s.nq->ExecuteCommandLists(1, ls);
             ++s.nf_value;
             h = s.nq->Signal(s.nf, s.nf_value);

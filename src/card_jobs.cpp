@@ -2,6 +2,7 @@
 #include "card_jobs.hpp"
 #include "diag.hpp"
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 
@@ -11,12 +12,11 @@ namespace
 {
 bool g_on = false;
 std::atomic<bool> g_shows{false};
-ID3D12CommandQueue *g_q = nullptr, *g_cq = nullptr;      // AddRef'd
 ID3D12QueryHeap *g_heap = nullptr; ID3D12Resource *g_read = nullptr;
 unsigned g_seen = 0u;                                    // bit m: mark m was made in this frame
-double g_handed = 0.0, g_copy_end = 0.0, g_seen_at = 0.0;
-double g_gpu_ms = 0.0, g_cq_ms = 0.0, g_qpc_ms = 0.0;    // a tick of each clock, in ms
-double g_zero = 0.0, g_cq_zero = 0.0;                    // counter ms = tick * its ms + zero
+double g_handed = 0.0, g_seen_at = 0.0; bool g_copying = false;   // g_copying: its copy was not done when it was handed over
+double g_gpu_ms = 0.0, g_qpc_ms = 0.0;                   // a tick of each clock, in ms
+const unsigned KEEP = 64u; double g_behind[KEEP] = {}; unsigned g_bn = 0u;   // seen done less the end on the card's clock, of the last frames
 struct window { double v[12] = {}; unsigned n = 0u; } g_w;
 std::mutex g_m; shares g_last{}; bool g_have = false;
 
@@ -34,12 +34,6 @@ HRESULT buffer(ID3D12Device *dev, UINT64 bytes, ID3D12Resource **out)
 }
 
 HRESULT heap(ID3D12Device *dev, unsigned n, ID3D12QueryHeap **out) { D3D12_QUERY_HEAP_DESC d{}; d.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; d.Count = n; return dev->CreateQueryHeap(&d, IID_PPV_ARGS(out)); }
-
-bool calibrate(ID3D12CommandQueue *q, double tick_ms, double &zero)
-{
-    UINT64 g = 0, c = 0; if (q == nullptr || tick_ms <= 0.0 || FAILED(q->GetClockCalibration(&g, &c))) return false;
-    zero = (double)c * g_qpc_ms - (double)g * tick_ms; return true;
-}
 
 template <class T> void drop(T *&p) { if (p != nullptr) { p->Release(); p = nullptr; } }
 
@@ -59,7 +53,7 @@ void tell()
 }
 }
 
-void arm(ID3D12CommandQueue *neural, ID3D12CommandQueue *copy, bool on)
+void arm(ID3D12CommandQueue *neural, bool on)
 {
     release();
     if (!on || neural == nullptr) return;
@@ -70,18 +64,17 @@ void arm(ID3D12CommandQueue *neural, ID3D12CommandQueue *copy, bool on)
     if (SUCCEEDED(h)) h = neural->GetTimestampFrequency(&hz);
     if (dev != nullptr) dev->Release();
     g_gpu_ms = hz > 0 ? 1000.0 / (double)hz : 0.0;
-    if (FAILED(h) || g_gpu_ms <= 0.0 || !calibrate(neural, g_gpu_ms, g_zero))
+    if (FAILED(h) || g_gpu_ms <= 0.0)
     {
         char l[160]; snprintf(l, sizeof l, "[MGPU][PK18] CardTimes=1, but the neural card's clock could not be set up (0x%08X). Nothing else changes.", (unsigned)h);
         mgpu::diag::warn(l); drop(g_heap); drop(g_read); return;
     }
-    neural->AddRef(); g_q = neural;
-    if (copy != nullptr && SUCCEEDED(copy->GetTimestampFrequency(&hz)) && hz > 0) { g_cq_ms = 1000.0 / (double)hz; if (calibrate(copy, g_cq_ms, g_cq_zero)) { copy->AddRef(); g_cq = copy; } }
+    g_bn = 0u;
     g_on = true; g_shows.store(true, std::memory_order_release);
     mgpu::diag::info("[MGPU][PK18] CardTimes=1: every job of a frame on the neural card is timed. One line every 1200 frames. READ-ONLY.");
 }
 
-void frame() { g_seen = 0u; g_handed = g_copy_end = g_seen_at = 0.0; }
+void frame() { g_seen = 0u; g_handed = g_seen_at = 0.0; g_copying = false; }
 
 void at(ID3D12GraphicsCommandList *cl, mark m) { if (g_on && cl != nullptr) { cl->EndQuery(g_heap, D3D12_QUERY_TYPE_TIMESTAMP, m); g_seen |= 1u << m; } }
 
@@ -94,9 +87,8 @@ void resolve(ID3D12GraphicsCommandList *cl)
 
 void unmade(mark a, mark b) { g_seen &= ~((1u << a) | (1u << b)); }
 static double now() { LARGE_INTEGER q{}; QueryPerformanceCounter(&q); return (double)q.QuadPart * g_qpc_ms; }
-void handed() { if (g_on && g_handed == 0.0) g_handed = now(); }
+void handed(ID3D12Fence *copied, unsigned long long value) { if (g_on && g_handed == 0.0) { g_copying = copied != nullptr && copied->GetCompletedValue() < (UINT64)value; g_handed = now(); } }
 void seen() { if (g_on) g_seen_at = now(); }
-void copied(unsigned long long ticks) { if (g_on && g_cq != nullptr) g_copy_end = (double)ticks * g_cq_ms + g_cq_zero; }
 
 void done()
 {
@@ -104,14 +96,19 @@ void done()
     if (!g_on || t == 0.0 || g_handed == 0.0 || (g_seen & (1u << LIST0)) == 0u || (g_seen & (1u << LIST1)) == 0u) return;
     const UINT64 *p = nullptr; D3D12_RANGE r{ 0, MARKS * 8u }, none{ 0, 0 };
     if (FAILED(g_read->Map(0, &r, (void **)&p)) || p == nullptr) return;
-    double at_[MARKS]; for (unsigned i = 0u; i < MARKS; ++i) at_[i] = (double)p[i] * g_gpu_ms + g_zero;
+    double at_[MARKS]; for (unsigned i = 0u; i < MARKS; ++i) at_[i] = (double)p[i] * g_gpu_ms;
     g_read->Unmap(0, &none);
+    const double behind = t - at_[LIST1];
+    if (g_bn != 0u && std::fabs(behind - g_behind[(g_bn - 1u) % KEEP]) > 1000.0) g_bn = 0u;           // one of the clocks was set anew
+    g_behind[g_bn++ % KEEP] = behind; if (g_bn < KEEP) return;
+    double zero = behind; for (double b : g_behind) if (b < zero) zero = b;
+    for (double &a : at_) a += zero;
     auto has = [](mark m) { return (g_seen & (1u << m)) != 0u; };
     const bool un = has(UNPACK0) && has(UNPACK1), ah = has(AHEAD0) && has(AHEAD1), fr = ah && has(FRAMES1), mo = has(MODEL0) && has(MODEL1);
     const double first = un ? at_[UNPACK0] : ah ? at_[AHEAD0] : at_[LIST0], all = t - g_handed;
     const double ahead_end = fr ? at_[FRAMES1] : ah ? at_[AHEAD1] : 0.0;
     double v[12] = {};
-    v[0] = all; v[1] = first - g_handed; v[2] = g_copy_end > g_handed ? (g_copy_end < first ? g_copy_end : first) - g_handed : 0.0;
+    v[0] = all; v[1] = first - g_handed; v[2] = g_copying ? v[1] : 0.0;
     v[3] = un ? at_[UNPACK1] - at_[UNPACK0] : 0.0;
     v[5] = ah ? at_[AHEAD1] - at_[AHEAD0] : 0.0; v[6] = fr ? at_[FRAMES1] - at_[AHEAD1] : 0.0;
     v[7] = mo ? at_[MODEL0] - at_[LIST0] : 0.0; v[8] = mo ? at_[MODEL1] - at_[MODEL0] : at_[LIST1] - at_[LIST0]; v[9] = mo ? at_[LIST1] - at_[MODEL1] : 0.0;
@@ -122,7 +119,6 @@ void done()
     for (unsigned i = 0u; i < 11u; ++i) g_w.v[i] += v[i];
     if (++g_w.n < 1200u) return;
     tell(); g_w = window{};
-    (void)calibrate(g_q, g_gpu_ms, g_zero); if (g_cq != nullptr) (void)calibrate(g_cq, g_cq_ms, g_cq_zero);          // the clocks drift apart by a few us a second
 }
 
 bool shows() { return g_shows.load(std::memory_order_acquire); }
@@ -162,7 +158,7 @@ void release()
     // The presents' heap stays: their thread may be in between. It is made once, for a device that lives as long as the add-on.
     if (g_on && g_w.n >= 100u) tell();
     g_on = false; g_shows.store(false, std::memory_order_release); g_w = window{}; g_seen = 0u;
-    drop(g_heap); drop(g_read); drop(g_q); drop(g_cq);
+    drop(g_heap); drop(g_read);
 }
 
 bool last(shares &s) { std::lock_guard<std::mutex> lk(g_m); s = g_last; return g_have; }

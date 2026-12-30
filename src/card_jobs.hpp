@@ -4,8 +4,10 @@
 //
 // The log said how long a frame keeps the neural card, and how long the list with the model in it runs. Between the two were 4 ms per frame
 // nobody could name (5120x2160, 2026-12-29: 24.3 ms in all; the model's list 12.1, frame generation 6.0, the picture shown ahead 2.0) - in
-// a menu as well as in play, less at a lower resolution. This puts a GPU timestamp between all jobs of a frame, brings them on the
-// processor's clock (GetClockCalibration) and says, every 1200 frames, what every part of the way from "handed to the card" to "seen done" was.
+// a menu as well as in play, less at a lower resolution. This puts a GPU timestamp between all jobs of a frame and says, every 1200
+// frames, what every part of the way from "handed to the card" to "seen done" was.
+// The two clocks: the processor cannot see the end of a frame before it has ended, and in the quickest of the last 64 frames it saw it at once.
+// That sets one clock against the other, to the time such a wake-up takes at best (some tens of us), and follows their drift.
 // The presents run on a queue of their own, beside the frame's jobs; what they take is told apart.
 //
 // THE CONTRACT: CardTimes=1 in mgpu.ini, read where the stream arms. Without it every call is one load. A timestamp costs the card
@@ -26,13 +28,12 @@ enum mark : unsigned
 };
 struct shares { float all, wait, copy, unpack, between, ahead, frames, before, model, after, seen, present, presents; unsigned frames_n; };   // ms per frame, see card_jobs.cpp
 
-void arm(ID3D12CommandQueue *neural, ID3D12CommandQueue *copy, bool on);
+void arm(ID3D12CommandQueue *neural, bool on);
 void frame();                                                    // a new frame's jobs begin to be recorded
 void at(ID3D12GraphicsCommandList *cl, mark m);
 void resolve(ID3D12GraphicsCommandList *cl);                     // in the frame's last list, after every at()
 void unmade(mark a, mark b);                                     // the list they were in never ran
-void handed();                                                   // a list of the frame goes to the card now; the first one counts
-void copied(unsigned long long ticks);                           // the end of this frame's copy, on the copy queue's own clock
+void handed(ID3D12Fence *copied, unsigned long long value);      // a list of the frame goes to the card now; the first one counts. It waits for `copied` to reach `value`
 void seen();                                                     // the processor sees that all of it has run
 void done();                                                     // after that: read, add, and tell every 1200 frames
 bool shows();                                                    // one load

@@ -34,16 +34,16 @@ int main()
     J::shares s[2]{};
     for (int mode = 0; mode < 2; ++mode)
     {   // 0: every job. 1: no unpacking and nothing shown ahead, the model by itself - and frame() without its other lists
-        J::arm(q, nullptr, true);
-        for (unsigned f = 0; f < 1210u; ++f)
+        J::arm(q, true);
+        for (unsigned f = 0; f < 1330u; ++f)
         {
             J::frame();
             if (mode == 0)
             {
-                ID3D12GraphicsCommandList *u = open(0); J::at(u, J::UNPACK0); work(u, 1); J::at(u, J::UNPACK1); J::handed(); run(q, u);
+                ID3D12GraphicsCommandList *u = open(0); J::at(u, J::UNPACK0); work(u, 1); J::at(u, J::UNPACK1); J::handed(nullptr, 0); run(q, u);
                 ID3D12GraphicsCommandList *h = open(1); J::at(h, J::AHEAD0); work(h, 2); J::at(h, J::AHEAD1); work(h, 8); J::at(h, J::FRAMES1); run(q, h);
             }
-            ID3D12GraphicsCommandList *m = open(2); J::at(m, J::LIST0); J::at(m, J::MODEL0); work(m, 4); J::at(m, J::MODEL1); J::handed(); run(q, m);
+            ID3D12GraphicsCommandList *m = open(2); J::at(m, J::LIST0); J::at(m, J::MODEL0); work(m, 4); J::at(m, J::MODEL1); J::handed(nullptr, 0); run(q, m);
             ID3D12GraphicsCommandList *r = open(3); work(r, 1); J::at(r, J::LIST1); J::resolve(r); run(q, r);
             if (mode == 0 && f % 40u == 7u) { J::frame(); }                      // an odd one: nothing may come of it
             q->Signal(done, ++v); done->SetEventOnCompletion(v, ev); WaitForSingleObject(ev, 10000); J::seen(); J::done();
@@ -57,7 +57,7 @@ int main()
     }
     check(s[0].frames > s[0].ahead * 1.5f && s[0].frames > s[0].unpack * 2.0f, "the job that takes longest is seen to"); check(s[1].unpack == 0.0f && s[1].ahead == 0.0f && s[1].frames == 0.0f && s[1].model > 0.0f, "a job a frame does not have takes nothing");
     check(s[0].presents > 0.8f, "the presents are timed as well");
-    J::arm(q, nullptr, false); J::frame(); check(!J::shows(), "without the key nothing is done");
+    J::arm(q, false); J::frame(); check(!J::shows(), "without the key nothing is done");
     if (iq != nullptr) { const UINT64 n = iq->GetNumStoredMessages(); unsigned e = 0; for (UINT64 i = 0; i < n; ++i) { SIZE_T z = 0; iq->GetMessage(i, nullptr, &z); std::vector<char> m(z); auto *p = (D3D12_MESSAGE *)m.data(); iq->GetMessage(i, p, &z); if (p->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) { if (e++ < 5) printf("  debug layer: %s\n", p->pDescription); } } check(e == 0, "the debug layer has nothing to say"); } else printf("  no debug layer here\n");
     printf(bad ? "%d FAILED\n" : "RESULT: all good\n", bad); return bad != 0;
 }
