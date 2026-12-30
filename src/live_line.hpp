@@ -10,10 +10,12 @@
 //   - A call costs a counter, a clock reading and 32 bytes. No lock, no wait, no file, no graphics card.
 //   - Any thread may call. The memory stays until the game ends.
 
+namespace mgpu::tiny { struct facts; }
 namespace mgpu::live
 {
 void arm(bool on);
 void mark(unsigned what, unsigned long long frame, unsigned arg = 0u);
-void mark_at(unsigned what, unsigned long long frame, double t_ms);   // t_ms: the performance counter in ms
+void mark_at(unsigned what, unsigned long long frame, double t_ms, unsigned arg = 0u);   // t_ms: the performance counter in ms
+void tell(const mgpu::tiny::facts &f);                                // PK16: what TinyAI=1 has done, one writer
 unsigned long long finished();                                        // the frame the model finished last
 }

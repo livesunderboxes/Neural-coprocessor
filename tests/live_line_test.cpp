@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cmath>
+#include <memory>
 #include <thread>
 #include <vector>
 #include "live_line.hpp"
@@ -62,6 +63,8 @@ int main()
     CHECK(!live::get(*p, p->head.load(), c)); CHECK(!live::get(*p, 0ull, c));
     live::mark(live::DONE, 77ull); CHECK(live::finished() == 77ull);
     live::arm(true); CHECK(live::finished() == 0ull && live::get(*p, p->head.load() - 1ull, c) && c.what == live::ARMED);
+    { static mgpu::tiny::facts x, y; CHECK(!live::told(*p, y)); x.seen = 1234; x.log[11].minute = 7.5f; live::tell(x); CHECK(live::told(*p, y) && y.seen == 1234 && y.log[11].minute == 7.5f); x.seen = 1235; live::tell(x); CHECK(live::told(*p, y) && y.seen == 1235);   // PK16
+      auto w = std::make_unique<live::page>(); live::tell(*w, x); CHECK(live::told(*w, y)); w->tiny_n.fetch_add(1u); CHECK(!live::told(*w, y)); w->tiny_n.fetch_add(1u); w->tiny_size -= 8u; CHECK(!live::told(*w, y)); }
     live::arm(false); const auto n = p->head.load(); live::mark(live::DONE, 1ull); CHECK(p->head.load() == n);
     printf(bad ? "%d FAILED\n" : "live line: ok\n", bad);
     return bad ? 1 : 0;

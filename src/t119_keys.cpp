@@ -21,6 +21,7 @@ std::atomic<bool> g_fca{false};   // PK2: FrameCapAfter
 std::atomic<bool> g_fcauto{false};   // PK3: FrameCapAuto
 std::atomic<bool> g_fctick{false};   // PK9: FrameCapTick
 std::atomic<bool> g_even{false};     // PK12: StepEven
+std::atomic<bool> g_tiny{false};     // PK16: TinyAI
     std::mutex g_mx;
     mgpu::tdiag::config g_tc;
     mgpu::perf::config  g_pc;
@@ -109,6 +110,7 @@ void load(const char *b, std::size_t n)
         g_fcauto.store(is1(b, n, "FrameCapAuto"), std::memory_order_relaxed);   // PK3
         g_fctick.store(is1(b, n, "FrameCapTick"), std::memory_order_relaxed);   // PK9
         g_even.store(is1(b, n, "StepEven"), std::memory_order_relaxed);         // PK12
+        g_tiny.store(is1(b, n, "TinyAI"), std::memory_order_relaxed);           // PK16
         g_fcp.store(fc != nullptr, std::memory_order_relaxed);
         const int v = fc != nullptr ? atoi(fc) : 0;
         g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed);
@@ -154,6 +156,7 @@ bool frame_cap_present()    { return g_fcp.load(std::memory_order_relaxed); }
 bool frame_cap_auto()       { return g_fcauto.load(std::memory_order_relaxed); }
 bool frame_cap_tick()       { return g_fctick.load(std::memory_order_relaxed) && frame_cap_auto(); }
 bool step_even()            { return g_even.load(std::memory_order_relaxed); }
+bool tiny_ai()              { return g_tiny.load(std::memory_order_relaxed); }
 bool frame_cap_after()      { return g_fca.load(std::memory_order_relaxed); }
 int  frame_cap()            { return g_fc.load(std::memory_order_relaxed); }
 void set_frame_cap(int v)   { g_fc.store((v >= 20 && v <= 500) ? v : 0, std::memory_order_relaxed); }

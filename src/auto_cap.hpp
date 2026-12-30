@@ -24,6 +24,8 @@
 
 #include <cmath>
 
+#include "tiny_ai.hpp"   // PK16
+
 namespace mgpu::autocap
 {
 struct controller
@@ -33,7 +35,7 @@ struct controller
     static constexpr double TURN_MAX = 4.0;  // ms
 
     // estimates, ms
-    double lead = 0.0, work = 0.0, turn = 1.0, copy = 0.0, miss = 1.0;   // miss: how far off `lead` usually is
+    double lead = 0.0, work = 0.0, turn = 1.0, copy = 0.0, miss = 1.0, last_work = 0.0;   // miss: how far off `lead` usually is
     unsigned lead_n = 0u, work_n = 0u;
 
     struct mark { unsigned long long f = 0ull; double t = 0.0, lead = 0.0; };
@@ -82,7 +84,7 @@ struct controller
         if (busy && cur == f)
         {
             const double w = t - began_at;
-            if (w > 0.0 && w < 200.0) { work = (work_n == 0u) ? w : work + (work_n < WARM ? 0.3 : 0.12) * (w - work); if (work_n < 1000000u) ++work_n; }
+            if (w > 0.0 && w < 200.0) { last_work = w; work = (work_n == 0u) ? w : work + (work_n < WARM ? 0.3 : 0.12) * (w - work); if (work_n < 1000000u) ++work_n; }
         }
         busy = false; ended_at = last_event = t;
     }
@@ -124,7 +126,7 @@ struct tick_gate
     static constexpr double GRACE = 8.0;     // ms, rule 2 below
 
     struct step { unsigned long long id = 0ull, seq = 0ull; double t = 0.0; };
-    struct born { unsigned long long f = 0ull; double t = 0.0; };
+    struct born { unsigned long long f = 0ull; double t = 0.0; unsigned long long seq = 0ull; };
     step steps[N]; born of[N];
     unsigned long long seq = 0ull, newest = 0ull;          // steps so far; the number of the last one
     unsigned long long F = 0ull, shown_seq = 0ull;         // the frame announced last, and which step it was
@@ -134,33 +136,50 @@ struct tick_gate
     // ties the two together. Measured 2026-12-29 16:26 (5120x2160, the game's card the limit): 40 and 15 ms in turn from step to step, while
     // the pictures went out every 26 ms. The world moved far, then little, at an even beat on screen. So a step that may begin early
     // is drawn halfway to where the rhythm of the steps before it would have it.
-    static constexpr double DRAW = 0.5, FOLLOW = 0.1;
+    static constexpr double DRAW = 0.5, FOLLOW = 0.1;       // DRAW and GRACE are style 0 of tiny_ai.hpp
     bool even = false; double pace = 0.0;                  // pace: from one step to the next, followed slowly
 
-    void reset() { const bool e = even; *this = tick_gate{}; even = e; }
+    // PK16 - TinyAI=1 (tiny_ai.hpp). `lead` follows the last frames slowly and knows nothing else: for the frames under way the forecast takes its
+    // place while it is closer. And how tight the hold is - slack, DRAW, GRACE - is what was found best while playing. The limits stay.
+    mgpu::tiny::ai *own = nullptr;
+
+    void reset() { const bool e = even; mgpu::tiny::ai *const o = own; *this = tick_gate{}; even = e; own = o; }
 
     bool again(unsigned long long id) const { return seq != 0ull && id == newest; }
     const step *find(unsigned long long id) const { const step &s = steps[id % N]; return s.seq != 0ull && s.id == id ? &s : nullptr; }
 
-    // the game may start step `id` from t on
-    void released(unsigned long long id, double t)
+    void look(const controller &c, double t, float *x) const { own->look(t, lead, pace, c.work, c.last_work, c.busy ? t - c.began_at : c.ended_at - t, x); }
+
+    // the game may start step `id` from t on, after a hold. d: how much later the rule alone would have let it
+    void released(unsigned long long id, double t, const controller *c = nullptr, double hold = 0.0, double d = 0.0)
     {
-        const double d = seq != 0ull ? t - steps[newest % N].t : 0.0;
-        if (d <= 0.0 || d > 100.0) pace = 0.0;                 // a stall: the rhythm begins again
-        else pace = pace <= 0.0 ? d : pace + FOLLOW * (d - pace);
+        if (own != nullptr && own->on && c != nullptr)
+        {
+            float x[mgpu::tiny::INPUTS]; look(*c, t, x);
+            own->began(seq + 1ull, t, hold, lead_n >= WARM && c->work_n >= controller::WARM ? lead : 0.0, x, d);
+        }
+        const double gap = seq != 0ull ? t - steps[newest % N].t : 0.0;
+        if (gap <= 0.0 || gap > 100.0) pace = 0.0;                 // a stall: the rhythm begins again
+        else pace = pace <= 0.0 ? gap : pace + FOLLOW * (gap - pace);
         step &s = steps[id % N]; s.id = id; s.seq = ++seq; s.t = t; newest = id;
     }
 
     // frame f was announced; the present before it carried step `id`
-    void announced(unsigned long long f, unsigned long long id)
+    void announced(unsigned long long f, unsigned long long id, double t = 0.0)
     {
         const step *s = find(id);
         if (f == F && s != nullptr) { if (s->seq > shown_seq) shown_seq = s->seq; return; }   // shown again without a new frame
         if (s == nullptr || s->seq <= shown_seq) { row = 0u; F = f; return; }     // a present without a step of its own
-        born &b = of[f % N]; b.f = f; b.t = s->t; F = f; shown_seq = s->seq; if (row < 1000000u) ++row;
+        born &b = of[f % N]; b.f = f; b.t = s->t; b.seq = s->seq; F = f; shown_seq = s->seq; if (own != nullptr && t > 0.0) own->announced(s->seq, t); if (row < 1000000u) ++row;
     }
 
+    static_assert(mgpu::tiny::LADDER[0].slack == 1.25 && mgpu::tiny::LADDER[0].draw == DRAW && mgpu::tiny::LADDER[0].grace == GRACE);
+    void taken(unsigned long long f, double t, double idle, double copy) { const born &b = of[f % N]; if (own != nullptr && f != 0ull && b.f == f) own->taken(b.seq, t, idle, copy); }
+    void pictured(unsigned long long f, double t) { const born &b = of[f % N]; if (own != nullptr && f != 0ull && b.f == f) own->pictured(b.seq, t); }
+
     double age(unsigned long long f, double t) const { const born &b = of[f % N]; return f != 0ull && b.f == f ? t - b.t : -1.0; }
+
+    unsigned long long seq_of(unsigned long long f) const { const born &b = of[f % N]; return f != 0ull && b.f == f ? b.seq : 0ull; }
 
     double start(unsigned long long f) const { const born &b = of[f % N]; return f != 0ull && b.f == f ? b.t : -1.0; }
 
@@ -168,6 +187,7 @@ struct tick_gate
     {
         const double l = age(f, t);
         if (l <= 0.0 || l > 300.0) return;
+        if (own != nullptr) own->arrived(of[f % N].seq, t);
         if (lead_n == 0u) lead = l;
         else { miss += 0.08 * (std::fabs(l - lead) - miss); lead += (lead_n < WARM ? 0.3 : 0.12) * (l - lead); }
         if (lead_n < 1000000u) ++lead_n;
@@ -176,19 +196,22 @@ struct tick_gate
     // It decides, and Present no longer holds: the steps are known, and the last one is not older than a stall.
     bool ready(double t) const { return row >= WARM && lead_n >= WARM && seq != 0ull && t - steps[newest % N].t < 500.0; }
 
-    double slack() const { const double s = 1.25 * miss; return s < 1.0 ? 1.0 : s > 5.0 ? 5.0 : s; }
+    double slack(double of = 1.25) const { const double s = of * miss, least = 0.8 * of; return s < least ? least : s > 5.0 ? 5.0 : s; }
 
     // It is t now: when may the game start its next step? A time <= t means now.
-    double due(const controller &c, double t) const
+    double due(const controller &c, double t, bool rule_only = false) const
     {
+        const bool mine = !rule_only && own != nullptr && own->asked();
+        const mgpu::tiny::style &how = mgpu::tiny::LADDER[!rule_only && own != nullptr && own->on ? own->tune.now % mgpu::tiny::FORE : 0u];   // PK16; 0: the numbers of this file
+        auto needs = [&](unsigned long long s) { const mgpu::tiny::ai::way *const w = mine ? own->find(s) : nullptr; return w != nullptr && w->ok ? w->own : lead; };
         if (c.work_n < controller::WARM || F == 0ull || t - c.last_event > 400.0) return t;
         const unsigned long long k = F + (seq - shown_seq) + 1ull;                       // the frame this step will become
         auto when = [&](unsigned long long j) -> double                                  // frame j across the link: known, or expected
         {
             if (controller::has(c.arr, j)) return c.arr[j % controller::N].t;
             double a = t;
-            if (j <= F) { if (of[j % N].f == j) a = of[j % N].t + lead; }
-            else for (unsigned i = 0u; i < N; ++i) if (steps[i].seq == shown_seq + (j - F)) { a = steps[i].t + lead; break; }
+            if (j <= F) { if (of[j % N].f == j) a = of[j % N].t + needs(of[j % N].seq); }
+            else for (unsigned i = 0u; i < N; ++i) if (steps[i].seq == shown_seq + (j - F)) { a = steps[i].t + needs(steps[i].seq); break; }
             return a < t ? t : a;
         };
         // Rule 1, the neural card is the limit: land just before it is free.
@@ -197,11 +220,11 @@ struct tick_gate
         unsigned long long j = c.cur + 1ull;
         if (k >= 3ull && j < k - 2ull) j = k - 2ull;                                     // the older ones will be passed over
         for (; j < k; ++j) { const double a = when(j); free = (free + c.turn > a ? free + c.turn : a) + c.work; }
-        double at = free + c.turn - c.copy - 1.5 - slack() - lead;
+        double at = free + c.turn - c.copy - 1.5 - slack(how.slack) - lead;
         // Rule 2, the game's card is the limit: never more than two frames under way. Reflex does better where it can;
         // GRACE leaves it room, so that the card is not left without work.
-        if (k >= 3ull) { const double b = when(k - 2ull) - GRACE; if (b > at) at = b; }
-        if (even && pace > 0.0) { const double beat = steps[newest % N].t + pace; if (at < beat) at += DRAW * (beat - at); }   // PK12
+        if (k >= 3ull) { const double b = when(k - 2ull) - how.grace; if (b > at) at = b; }
+        if (even && pace > 0.0) { const double beat = steps[newest % N].t + pace; if (at < beat) at += how.draw * (beat - at); }   // PK12
         const double top = t + 2.0 * (c.work + c.turn);
         return at < t ? t : at > top ? top : at;
     }

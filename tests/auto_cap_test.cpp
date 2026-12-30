@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <random>
 #include <vector>
@@ -85,19 +86,22 @@ static void check(bool ok, const char *what) { if (!ok) { ++bad; printf("   FAIL
 
 // PK9. The game as it really is (Tequila's own log of 2026-12-29): one thread steps the world from the input, one records, one shows.
 // "input" is the moment the step may start. mode 0: held in Present, 1: held at the step (FrameCapTick), 2: no cap.
-struct chain { double tick, rec, gpu, nr, copy, link, turn, noise, wave; unsigned drop = 0; double blind_from = 1e18, blind_to = 1e18; };   // drop: every so many steps one is never shown; blind: presents without a number
-struct outcome { double fps, card, total, missed, idle5090, idle5070, hold, sd, step_sd, turns, off; };   // step_sd, turns: from step to step, and how the one goes with the next (-1: in turn). off: the world's step against the picture's
+struct chain { double tick, rec, gpu, nr, copy, link, turn, noise, wave; unsigned drop = 0; double blind_from = 1e18, blind_to = 1e18; double swing = 0.0, spike = 0.0; };   // drop: every so many steps one is never shown; blind: presents without a number
+struct outcome { double fps, card, total, missed, idle5090, idle5070, hold, sd, step_sd, turns, off, late = 0.0; };   // step_sd, turns: from step to step, and how the one goes with the next (-1: in turn). off: the world's step against the picture's
+static mgpu::tiny::ai *TINY = nullptr;   // the one the last run used
 static outcome run_chain(const chain &s,int mode,double secs,unsigned seed){
   std::mt19937 rng(seed); std::normal_distribution<double> nd; auto jit=[&](double v,double r){double k=1+r*nd(rng); return v*std::clamp(k,.6,1.8);};
-  const double DT=.05, END=secs*1000; controller c; mgpu::autocap::tick_gate g; g.even=mode==2; if(mode==2) mode=1;
+  const double DT=.05, END=secs*1000; controller c; mgpu::autocap::tick_gate g; static mgpu::tiny::ai own; if(mode==3){ own=mgpu::tiny::ai{}; own.on=true; own.reset(); g.own=&own; TINY=&own; } g.even=mode>=2; if(mode>=2) mode=1;
+  double ar1=0,ar2=0; const double keep=.8, fresh=std::sqrt(1-keep*keep); auto drift=[&](double &a){ a=keep*a+fresh*nd(rng); return std::clamp(1+s.swing*a,.6,1.8); }; long late=0,came=0;   // swing: what one frame needed says something about the next; spike: every 90 or so frames a step takes that much longer, and the next one a third of it
+  double left=0; auto jump=[&]{ if(s.spike<=0) return 0.; if(left>0){const double l=left; left=0; return l;} if(rng()%90==0){left=s.spike/3; return s.spike;} return 0.; };
   struct fr{double tick=0,arr=1e18,gpu=0,sig=0;}; std::vector<fr>F(1);
-  int ts=0; double t_until=0; unsigned long long K=0; std::vector<double> T(1,0); // the thread that steps
+  int ts=0; double t_until=0,ahead=0; unsigned long long K=0; std::vector<double> T(1,0); // the thread that steps
   int rs=0,ps=0; double r_until=0,hold_to=0,rel_t=0; unsigned long long rK=0; unsigned long long f=0,f_tick=0; double gpu_free=0,gidle=0; unsigned long long arrived=0,taken=0,nf=0,latched=0,passed=0;
   bool nb=false; double n_end=0,latch_at=0,est=25,cq=0,nidle=0,holdsum=0; std::vector<double> d1,d2,ends,began; long frames=0;
   for(double t=0;t<END;t+=DT){ double w=1+s.wave*std::sin(t/2300.)+.5*s.wave*std::sin(t/710.);
     // the thread that steps: 0 may begin, 1 held, 2 working, 3 waits for the one that records
     if(ts==0){ ++K; T.push_back(t); ts=1; }
-    if(ts==1){ const double due=mode==1&&g.ready(t)?g.due(c,t):t; if(t>=due){ holdsum+=t-T[K]; T[K]=t; g.released(K,t); ts=2; t_until=t+jit(s.tick,s.noise);} }
+    if(ts==1){ const bool mine=mode==1&&g.ready(t); if(g.own&&t<=T[K]) ahead=mine?g.due(c,t,true)-g.due(c,t):0; const double due=mine?g.due(c,t):t; if(t>=due){ g.released(K,t,&c,t-T[K],ahead); holdsum+=t-T[K]; T[K]=t; ts=2; t_until=t+jit(s.tick,s.noise)*drift(ar1)+jump();} }
     if(ts==2&&t>=t_until) ts=3;
     // the thread that records: 0 idle, 1 recording, 2 waits for the thread that shows
     if(rs==0&&ts==3&&s.drop&&K%s.drop==0) ts=0; else if(rs==0&&ts==3){ rs=1; r_until=t+jit(s.rec,s.noise); rK=K; ts=0; }
@@ -105,17 +109,17 @@ static outcome run_chain(const chain &s,int mode,double secs,unsigned seed){
     // the thread that shows: 0 idle, 2 in Present (chain), 3 held by rule 2, 4 held until
     if(ps==4&&t>=hold_to) ps=0;
     if(ps==3&&(f<2||F[f-1].arr<=t||t>=hold_to)){ double d=c.due(f,t); if(d>t){holdsum+=d-t;} hold_to=d; ps=4; if(t>=d) ps=0; rel_t=std::max(d,t); }
-    if(ps==0&&rs==2){ ++f; F.push_back({}); F[f].tick=T[rK]; f_tick=rK; c.released(f,rel_t>0?rel_t:t); rs=0; ps=2; double st=std::max(t+.3,gpu_free); if(gpu_free>0&&t>2000) gidle+=std::max(0.,st-gpu_free); gpu_free=st+jit(s.gpu*w,s.noise); F[f].gpu=gpu_free; F[f].arr=1e18; F[f].sig=t+1.0; }
-    if(ps==2&&t>=F[f].sig&&(f<3||F[f-2].gpu<=t)){ F[f].arr=std::max(F[f].gpu,t)+s.link; ++frames; if(t>=s.blind_from&&t<s.blind_to){g.row=0;g.F=f;} else g.announced(f,f_tick); if(mode==0||(mode==1&&!g.ready(t))){hold_to=t+60; ps=3;} else {ps=0; rel_t=t; c.released(f+1,t);} }
+    if(ps==0&&rs==2){ ++f; F.push_back({}); F[f].tick=T[rK]; f_tick=rK; c.released(f,rel_t>0?rel_t:t); rs=0; ps=2; double st=std::max(t+.3,gpu_free); if(gpu_free>0&&t>2000) gidle+=std::max(0.,st-gpu_free); gpu_free=st+jit(s.gpu*w,s.noise)*drift(ar2); F[f].gpu=gpu_free; F[f].arr=1e18; F[f].sig=t+1.0; }
+    if(ps==2&&t>=F[f].sig&&(f<3||F[f-2].gpu<=t)){ F[f].arr=std::max(F[f].gpu,t)+s.link; ++frames; if(t>=s.blind_from&&t<s.blind_to){g.row=0;g.F=f;} else g.announced(f,f_tick,t); if(mode==0||(mode==1&&!g.ready(t))){hold_to=t+60; ps=3;} else {ps=0; rel_t=t; c.released(f+1,t);} }
     while(arrived<f&&F[arrived+1].arr<=t&&F[arrived+1].arr>0&&F[arrived+1].arr<1e17){++arrived; c.arrived(arrived,t); g.arrived(arrived,t); if(t>2000)d1.push_back(F[arrived].gpu-F[arrived].tick);}
     if(nb&&latched==0&&t>=latch_at&&arrived>nf){latched=arrived; cq=std::max(cq,t)+s.copy;}
-    if(nb&&t>=n_end){nb=false; c.ended(nf,t); if(t>2000){d2.push_back(t-F[nf].tick); ends.push_back(t); began.push_back(F[nf].tick);} }
+    if(nb&&t>=n_end){nb=false; c.ended(nf,t); g.pictured(nf,t); if(t>2000){d2.push_back(t-F[nf].tick); ends.push_back(t); began.push_back(F[nf].tick);} }
     if(!nb){ unsigned long long p=0; bool cp=false; if(latched>taken&&arrived-latched<=1){p=latched;cp=true;} else if(arrived>taken)p=arrived; latched=0;
-      if(p){ if(taken&&t>2000)passed+=p-taken-1; double sub=t+s.turn,wk=jit(s.nr,s.noise*.6); if(!cp)cq=std::max(cq,sub)+s.copy; double wt=std::max(0.,cq-sub); taken=nf=p; nb=true; n_end=sub+wt+wk; latch_at=sub+std::max(0.,est-s.copy-1.5); est=wk; c.began(p,sub,s.copy);} else if(t>2000)nidle+=DT; }
+      if(p){ if(taken&&t>2000){passed+=p-taken-1; ++came; if(!cp||t-c.ended_at>.2)++late;} double sub=t+s.turn;  g.taken(p,sub,sub-c.ended_at,s.copy); double wk=jit(s.nr,s.noise*.6); if(!cp)cq=std::max(cq,sub)+s.copy; double wt=std::max(0.,cq-sub); taken=nf=p; nb=true; n_end=sub+wt+wk; latch_at=sub+std::max(0.,est-s.copy-1.5); est=wk; c.began(p,sub,s.copy);} else if(t>2000)nidle+=DT; }
   }
   auto mean=[](std::vector<double>&v){double m=0;for(double x:v)m+=x;return v.empty()?0:m/v.size();}; double sp=(END-2000)/1000; double gm=0,gv=0; for(size_t i=1;i<ends.size();++i)gm+=ends[i]-ends[i-1]; gm/=ends.size()-1; for(size_t i=1;i<ends.size();++i)gv+=std::pow(ends[i]-ends[i-1]-gm,2);
   std::vector<double> ds; double off=0,v0=0,v1=0; for(size_t i=1;i<began.size();++i){ds.push_back(began[i]-began[i-1]); off+=std::fabs(ends[i]-ends[i-1]-ds.back());} const double dm=mean(ds); for(size_t i=0;i<ds.size();++i){v0+=(ds[i]-dm)*(ds[i]-dm); if(i)v1+=(ds[i]-dm)*(ds[i-1]-dm);}
-  return {ends.size()/sp,mean(d1),mean(d2),100.*passed/std::max<double>(1,passed+ends.size()),gidle/std::max<size_t>(1,d1.size()),100*nidle/(END-2000),holdsum/std::max(1l,frames),std::sqrt(gv/ends.size()),std::sqrt(v0/std::max<size_t>(1,ds.size())),v1/std::max(v0,1e-9),off/std::max<size_t>(1,ds.size())};
+  return {ends.size()/sp,mean(d1),mean(d2),100.*passed/std::max<double>(1,passed+ends.size()),gidle/std::max<size_t>(1,d1.size()),100*nidle/(END-2000),holdsum/std::max(1l,frames),std::sqrt(gv/ends.size()),std::sqrt(v0/std::max<size_t>(1,ds.size())),v1/std::max(v0,1e-9),off/std::max<size_t>(1,ds.size()),100.*late/std::max(1l,came)};
 }
 
 int main()
@@ -211,6 +215,50 @@ int main()
             check(r[1].fps > r[0].fps * .99, "even steps cost frame rate"); check(r[1].total < r[0].total + .5, "even steps cost delay"); check(r[1].missed < r[0].missed + .5, "even steps lose frames"); check(r[1].off < r[0].off + .1, "even steps do not help the world keep time");
             if (i++ == 0) { check(r[0].step_sd > 3 && r[0].turns < -.8, "the simulator no longer shows the steps taking turns"); check(r[1].step_sd < 1.2 && r[1].turns > 0 && r[1].off < r[0].off * .5, "the steps still take turns"); }
         }
+    }
+    {   // PK16, the tuner alone: pictures whose queue, idle time and evenness depend on the style, under noise as it was measured (2026-12-29)
+        namespace T = mgpu::tiny; std::mt19937 rng(3); std::normal_distribution<double> nd;
+        auto play = [&](T::tuner &u, const double (&waits)[4], const double (&idle)[4], double secs, double idle_all, unsigned &kept, unsigned &undone, unsigned &ended)
+        {
+            static double t = 1000.0, s = 900.0;
+            for (double e = t + secs * 1000.0; t < e;)
+            {
+                const unsigned k = u.now % T::FORE; const double id = std::max(0.0, idle_all + idle[k] + .8 * nd(rng)), d = 24.5 + id + 1.6 * nd(rng); t += d; s += 24.5 + idle_all + idle[k] + 1.9 * nd(rng);
+                s += .1 * (t - 75.0 - s); T::change c{}; const unsigned w = u.picture(t, s, waits[k] + 2.0 * nd(rng), id, c); if (w == 1u + T::KEPT) ++kept; if (w == 1u + T::UNDONE) ++undone; if (w) ++ended;
+            }
+        };
+        const double falls[4] = { 9.0, 7.6, 6.2, 5.6 }, costs[4] = { 0.0, .15, .35, 1.6 }, flat[4] = { 9, 9, 9, 9 }, none[4] = {}, worse[4] = { 9.0, 11.0, 12.0, 13.0 };
+        unsigned right = 0, calm = 0, back = 0, moved = 0;
+        for (int i = 0; i < 20; ++i)
+        {
+            unsigned k = 0, x = 0, n = 0; T::tuner a; play(a, falls, costs, 1200, 0, k, x, n); right += a.best[0] == 2u; moved += k;
+            k = x = 0; play(a, worse, costs, 900, 0, k, x, n); back += a.best[0] == 0u;                                  // what was best no longer is
+            T::tuner b; k = x = n = 0; play(b, flat, none, 1200, 0, k, x, n); calm += b.best[0] == 0u && n < 24u;
+        }
+        printf("the tuner, 20 runs each: finds the best timing in %u, goes back when it no longer is in %u, leaves things alone when nothing helps in %u\n", right, back, calm);
+        check(right >= 17, "it does not find the best timing"); check(back >= 19, "it stays with a timing that became worse"); check(calm >= 13, "it changes things for nothing");
+        T::tuner g; unsigned k = 0, x = 0, n = 0; play(g, falls, costs, 60, 6.0, k, x, n); check(g.kase == T::GAME_LIMIT, "it does not see that the game is the limit");
+    }
+    {   // PK16 in the whole chain. What it says it brings has to be what it brings
+        chain hard = { 17, 6, 19.5, 22.8, 3.9, 1.8, .6, .04, .08 }, both = hard, menu = { 8, 2, 4, 16.4, 3.7, 1.6, .5, .08, .05 }, cpu = { 30, 7, 15, 16, 3.9, 1.8, .6, .08, .05 }; hard.swing = both.swing = .1; both.gpu = 22.5; both.spike = 18;
+        struct { const char *name; chain z; double saves, says; } C[] = { { "the neural card is the limit", hard, 1.0, .9 }, { "both cards near their limit", both, .7, 0 }, { "a menu", menu, -.6, 0 }, { "the CPU is the limit", cpu, -.6, 0 } };
+        printf("learning while it runs, mean of 3 runs of 15 minutes\n");
+        for (auto &x : C)
+        {
+            outcome r[2]{}; double says = 0, off0 = 0, off1 = 0; for (int m = 0; m < 2; ++m) for (unsigned i = 0; i < 3; ++i)
+            {
+                const outcome o = run_chain(x.z, 2 + m, 900, 70 + i); r[m].fps += o.fps / 3; r[m].total += o.total / 3; r[m].missed += o.missed / 3; r[m].off += o.off / 3; r[m].sd += o.sd / 3;
+                if (m == 0) continue;
+                const mgpu::tiny::facts &f = TINY->f; says += f.brings.waits / 3; off0 += f.off_rule / 3; off1 += f.off_own / 3; float sum = 0; for (float v : f.share) sum += v;
+                check(f.seen > 20000 && std::fabs(sum - 1.0f) < .01f && f.changes >= f.kept && f.last_real > 0 && f.tests >= f.kept, "what it says about itself is not sound");
+            }
+            printf("  %-32s %5.2f -> %5.2f fps, to picture %5.2f -> %5.2f ms (it says %+.2f), pictures uneven %.2f -> %.2f, steps against pictures %.2f -> %.2f | off by %.2f ms, the forecast by %.2f\n", x.name, r[0].fps, r[1].fps, r[0].total, r[1].total, says, r[0].sd, r[1].sd, r[0].off, r[1].off, off0, off1);
+            check(r[0].total - r[1].total > x.saves, "it does not save the delay it should"); check(r[1].fps > r[0].fps * .985, "it costs frame rate"); check(r[1].missed < .5, "it loses frames"); check(r[1].sd < r[0].sd + .45, "it makes the pictures uneven");
+            if (x.says > 0) { check(off1 < off0 * .92, "the forecast is no better than the rule"); check(says < -x.says && std::fabs(says + r[0].total - r[1].total) < 1.0, "it says it brings something else than it does"); }
+        }
+        mgpu::tiny::memory m; TINY->keep(m); static mgpu::tiny::ai next; check(next.recall(m) && next.f.before == TINY->f.seen + TINY->f.before && next.f.runs == TINY->f.runs + 1u, "what was learned is not remembered");
+        next.on = true; next.reset(); check(next.f.before == m.seen && std::memcmp(next.mind.w, m.w, sizeof m.w) == 0 && next.tune.best[0] == m.best[0], "a new start forgets it");
+        m.w[7] += 1.0f; check(!next.recall(m), "a damaged memory is taken"); mgpu::tiny::memory z{}; check(!next.recall(z), "an empty one is taken");
     }
     controller c; check(c.due(5, 100.0) == 100.0, "it holds before it has measured anything");
     printf(bad ? "\n%d FAILED\n" : "\nall good\n", bad); return bad != 0;

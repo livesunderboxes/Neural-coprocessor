@@ -52,10 +52,15 @@ void mark(unsigned what, unsigned long long frame, unsigned arg)
     put(*g_p.load(std::memory_order_relaxed), what, frame, q.QuadPart, arg);
 }
 
-void mark_at(unsigned what, unsigned long long frame, double t_ms)
+void mark_at(unsigned what, unsigned long long frame, double t_ms, unsigned arg)
 {
     if (!g_on.load(std::memory_order_acquire)) return;
-    put(*g_p.load(std::memory_order_relaxed), what, frame, (long long)(t_ms * g_per_ms), 0u);
+    put(*g_p.load(std::memory_order_relaxed), what, frame, (long long)(t_ms * g_per_ms), arg);
+}
+
+void tell(const mgpu::tiny::facts &f)
+{
+    if (g_on.load(std::memory_order_acquire)) tell(*g_p.load(std::memory_order_relaxed), f);
 }
 
 unsigned long long finished() { return g_done.load(std::memory_order_relaxed); }
