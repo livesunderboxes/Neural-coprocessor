@@ -84,6 +84,7 @@ arm_info g_i{};
 float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
 bool g_invert = false, g_pace = true;
 // R371 / R372 / R373 (0.5.1 discovery). Every key absent = the 0.5.1 path, byte for byte.
+std::atomic<int> g_moment{0};                                // PK20: FGPhase as TinyAI wants it for the next pair (50, 67, 75); 0: not up to it
 mgpu::steady::pacer g_steady; unsigned g_steady_n = 0u;   // PK17: the presenting thread only (no such thread exists where the arm resets them)
 std::atomic<int> g_pace_mode{1};       // FGPace: 0 no wait, 1 the 0.5.1 rule (per pair), 2 clock on scene time, 3 absolute clock (compare only), 4 steady_age.hpp
 unsigned g_mult_req = 2u;              // FGMulti as read (2..4)
@@ -197,6 +198,7 @@ struct job_t { set_t *set = nullptr; bool gen = false; float r = 0, g = 0, b = 0
                // R390 / R391: read only when lim is true. show = in-between frames to present, sel[k] = which of the
                // pair's `have` frames is the k-th one, step_ms = spacing of the frames shown, refresh_ms = display period.
                bool lim = false; unsigned show = 0u, have = 0u; unsigned char sel[3] = { 0, 0, 0 }; double step_ms = 0.0, refresh_ms = 0.0;
+               float phase = 0.0f;     // PK20
                bool fill = false;      // R391: the pair was recorded under FGFill
                // R396 (FrameGen=5): fwd_n != 0 = this job pushes set->real forward fwd_n times; nothing above is read
                unsigned fwd_n = 0u; mgpu::fgfwd::pair fwd{};
@@ -711,16 +713,16 @@ void pk17_tell(bool stepped)
     const mgpu::steady::score a = g_steady.own.now(), b = g_steady.before.now();
     if (stepped)
     {
-        mgpu::tiny::pacing p{}; p.on = 1u; p.goal = (std::uint32_t)(g_steady.goal < 0.0 ? 0.0 : g_steady.goal); p.level = g_steady.pick; p.levels = mgpu::steady::LEVELS; p.changes = g_steady.changes;
+        mgpu::tiny::pacing p{}; p.on = 1u; p.goal = (std::uint32_t)(g_steady.goal < 0.0 ? 0.0 : g_steady.goal); p.level = g_steady.pick; p.levels = mgpu::steady::LEVELS; p.changes = g_steady.changes; p.moment = (std::uint32_t)(g_steady.asked() * 100.0 + 0.5);
         p.off = (float)a.off; p.delay = (float)a.delay; p.off_before = (float)b.off; p.delay_before = (float)b.delay;
         mgpu::autocap::paced(p);
     }
     if (++g_steady_n < 1200u) return;
     g_steady_n = 0u;
-    char l[420];
+    char l[560];
     if (g_steady.follow == 0ull) snprintf(l, sizeof l, "[MGPU][PK17] FGPace=4: this game's steps are not known (no Reflex marks), so the pictures of a pair are spread evenly.");
-    else snprintf(l, sizeof l, "[MGPU][PK17] FGPace=4, goal %d: pictures are %.2f ms from their place and shown %.2f ms after they are ready, on average | with FGPhase=75 it would be %.2f and %.2f | level %u of %u, changed %u time(s) | "
-                  "a pair needs %.1f ms, which varies by %.1f", (int)g_steady.goal, a.off, a.delay, b.off, b.delay, g_steady.pick + 1u, mgpu::steady::LEVELS, g_steady.changes, g_steady.mean, g_steady.dev);
+    else snprintf(l, sizeof l, "[MGPU][PK17] FGPace=4, goal %d: pictures are %.2f ms from their place, %.2f ms older than they had to be and seen for %.1f ms, on average | with FGPhase=75 it would be %.2f, %.2f and %.1f | the generated one is at %.2f of a step | level %u of %u, changed %u time(s) | "
+                  "a pair needs %.1f ms, which varies by %.1f", (int)g_steady.goal, a.off, a.delay, a.hold, b.off, b.delay, b.hold, g_steady.choice ? g_steady.asked() : 0.5, g_steady.pick + 1u, mgpu::steady::LEVELS, g_steady.changes, g_steady.mean[g_steady.choice ? g_steady.ph : 0u], g_steady.dev);
     mgpu::diag::info(l);
 }
 
@@ -752,7 +754,7 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
     if (k <= 0.0) return mgpu::fgpace::pair_relative(t0, 0.0, n, wait_abs, present);
     if (job.pace == 4 && !job.lim && n < mgpu::steady::MOST)
     {   // PK17: each picture the same time after the moment it shows
-        double at[mgpu::steady::MOST]; const bool stepped = g_steady.plan(t0, mgpu::autocap::started(job.frame), n, at);
+        double at[mgpu::steady::MOST]; const bool stepped = g_steady.plan(t0, mgpu::autocap::started(job.frame), n, at, (double)job.phase); { const double q = g_steady.asked(); g_moment.store(q <= 0.0 ? 0 : q > 0.7 ? 75 : q > 0.6 ? 67 : 50, std::memory_order_relaxed); }
         pk17_tell(stepped);
         for (unsigned i = 0; i <= n; ++i) { wait_abs(at[i]); if (!present(i)) return false; }
         return true;
@@ -1076,7 +1078,7 @@ bool arm(const arm_info &i)
                          "do not change within an arm). Absent: each paced present takes the stream lock twice and queues "
                          "behind the bridge thread while it records its pass. Read the [R371] line (FGInstr=1): the "
                          "presenting thread's wait for the stream lock.");
-    g_steady.goal = mgpu::t119::tiny_ai() ? (double)mgpu::t119::tiny_goal() : -1.0; g_steady.reset(); g_steady_n = 0u;   // PK17
+    g_steady.goal = mgpu::t119::tiny_ai() ? (double)mgpu::t119::tiny_goal() : -1.0; g_steady.choice = g_phase.load(std::memory_order_relaxed) == 0; g_steady.reset(); g_steady_n = 0u; g_moment.store(0, std::memory_order_relaxed);   // PK17
     if (g_pace_mode.load(std::memory_order_relaxed) == 4) mgpu::diag::info("[MGPU][PK17] FGPace=4: every picture is shown the same time after the moment it shows. Needs FrameCapTick=1 and a game with Reflex.");
     g_scene.reset(); g_clk.reset(); g_clk.clear_counts(); g_abs.reset(); g_abs.clear_counts(); g_r372_alt_jobs = 0ull;   // R372 (no pacing thread exists here: release() joined it)
     g_thread_failed.store(false);
@@ -1405,7 +1407,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         unsigned r401_c = r373_n, r401_i = 1u;
         bool r401_reset = reset;
         {
-            const int r401_ph = g_phase.load(std::memory_order_relaxed);
+            const int pk20 = g_pace_mode.load(std::memory_order_relaxed) == 4 ? g_moment.load(std::memory_order_relaxed) : 0, r401_set = g_phase.load(std::memory_order_relaxed), r401_ph = r401_set != 0 || pk20 == 0 ? r401_set : pk20 == 50 ? 0 : pk20;      // an FGPhase in the ini counts for more
             if (r401_ph != 0 && r373_n == 1u && r391_mode == 0 && !reset && !g_ph_refused)
             {
                 const unsigned want = (r401_ph == 67) ? 2u : 3u;
@@ -1527,6 +1529,7 @@ bool handoff(float r, float g, float b)
     job.ahead = st.seated ? st.ah_plan : 0u;   // R399 (FGAhead): 0 with the key absent
     if (st.phase > 0.0f && st.phase < 1.0f)    // R401 (FGPhase): the neural frame waits the REST of the interval behind its in-between frame
         job.half_ms = ((g_ema_ms > 0.0) ? g_ema_ms : 16.0) * (double)(1.0f - st.phase);
+    job.phase = st.phase;              // PK20: which moment this pair's generated picture shows
     {   // R371 / R372 / R373. With every key absent: alt stays false and the job is the 0.5.1 job.
         mgpu::fginstr::note_handoff(r372_dt);   // one relaxed load when FGInstr is absent
         if (g_live && (g_handoffs.load(std::memory_order_relaxed) % 120ull) == 119ull) r372_read_live();

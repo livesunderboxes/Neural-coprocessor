@@ -234,9 +234,9 @@ struct tick_gate
         // Rule 2, the game's card is the limit: never more than two frames under way. Reflex does better where it can;
         // GRACE leaves it room, so that the card is not left without work.
         if (k >= 3ull) { const double b = when(k - 2ull) - how.grace; if (b > at) at = b; }
-        // Rule 3, PK19 - the queue nobody sees: a step that begins too long before the frame before it is across the link gains nothing, its frame waits for
+        // Rule 3, PK19/20 - the queue nobody sees: a step that begins too long before the frame before it is across the link gains nothing, its frame waits for
         // the game's card. When that frame comes is guessed twice where the one before it is there already, and the mean is closer than either.
-        if (how.early > 0.0 && own->queue.known() && k >= 3ull)
+        if (how.price > 0.0 && own->later.known() && own->queue.known() && k >= 3ull)
         {
             double last = when(k - 1ull);
             if (!controller::has(c.arr, k - 1ull) && controller::has(c.arr, k - 2ull))
@@ -244,7 +244,7 @@ struct tick_gate
                 const double there = c.arr[(k - 2ull) % controller::N].t, since = began_of(k - 1ull);
                 if (since > 0.0) { double b = there + own->queue.next(since - there); if (b < t) b = t; last = mine ? 0.5 * (last + b) : b; }
             }
-            const double b = last + own->queue.at() - how.early; if (b > at) at = b;
+            const double b = last + own->later.room; if (b > at) at = b;
         }
         if (even && pace > 0.0) { const double beat = steps[newest % N].t + pace; if (at < beat) at += how.draw * (beat - at); }   // PK12
         const double top = t + 2.0 * (c.work + c.turn);

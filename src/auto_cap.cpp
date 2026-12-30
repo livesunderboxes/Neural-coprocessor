@@ -194,8 +194,8 @@ void report(double t)   // g_m held
              (unsigned long long)f.seen, (unsigned long long)f.before, f.runs, f.off_own, f.off_rule, seen != 0ull ? 100.0 * (double)(asked < seen ? asked : seen) / (double)seen : 0.0, own_name(f.best[f.kase]),
              f.kase == mgpu::tiny::NEURAL_LIMIT ? "the neural card" : "the game", f.tests, f.kept, f.pairs, f.brings.delay, f.brings.every, f.brings.idle, f.brings.off, f.brings.uneven);
     mgpu::diag::info(l);
-    snprintf(l, sizeof l, "[MGPU][PK19] TinyAI: a frame should be across the link %.1f ms before the neural card is free (the rule says %.1f), %.0f%% came too late for their copy | the queue on the game's card: a step can begin %.0f ms before the frame before it is there without its own being late%s",
-             f.margin, f.margin_rule, 100.0 * f.too_late, -f.bend, f.bend == 0.0f ? " (not known yet)" : "");
+    snprintf(l, sizeof l, "[MGPU][PK19] TinyAI: a frame should be across the link %.1f ms before the neural card is free (the rule says %.1f), %.0f%% came too late for their copy | a step begins %.0f ms before the frame before it is there, and 1 ms later would cost %.2f ms%s",
+             f.margin, f.margin_rule, 100.0 * f.too_late, -f.room, f.price < 0.0f ? 0.0 : f.price, f.price < 0.0f ? " (not known yet)" : "");
     mgpu::diag::info(l);
 }
 }

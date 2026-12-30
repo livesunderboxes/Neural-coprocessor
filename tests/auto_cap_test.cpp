@@ -228,6 +228,25 @@ int main()
         printf("the bend, 20 runs: %.1f ms off at worst, follows a change in %u, never says more than it saw in %u\n", worst, moved, never);
         check(worst <= 3.0, "it does not find the bend"); check(moved >= 18, "it does not follow"); check(never == 20, "it says more than it saw");
     }
+    {   // PK20, the price alone: steps begin where it says, with the wobble a game has, and the scene changes every 1500 frames
+        std::mt19937 rng(9); std::normal_distribution<double> nd; double worst = 0, sum = 0, off = 0; int n = 0, m = 0;
+        for (int i = 0; i < 12; ++i)
+        {
+            mgpu::tiny::price p; double x = -26, wob = 0; for (int scene = 0; scene < 6; ++scene)
+            {
+                const double at = -16.0 - 3.0 * (double)(rng() % 5u), wide = 2.5 + .5 * (double)(rng() % 3u); auto cost = [&](double v) { return 1.0 / (1.0 + std::exp(-(v - at) / wide)); }; double seen = 0, said = 0; int k = 0;
+                for (int f = 0; f < 1500; ++f)
+                {
+                    wob = .6 * wob + 2.2 * nd(rng); x = (p.known() ? p.room : -26.0) + wob; if (x > -1) x = -1; const double y = 25.0 + wide * std::log(1.0 + std::exp((x - at) / wide)) + 1.8 * nd(rng) + (rng() % 60 == 0 ? 15.0 : 0.0); p.learn(x, y, 24.0 + 2.0 * nd(rng), .25);
+                    if (f >= 1000) { seen += cost(x); said += p.slope; ++k; }
+                }
+                sum += seen / k; ++n; worst = std::max(worst, std::fabs(seen / k - .25)); off += std::fabs(said - seen) / k; ++m;
+            }
+        }
+        printf("the price, 72 scenes: steps begin where 1 ms later costs %.2f ms (asked for .25, %.2f off at worst), it says so to within %.2f\n", sum / n, worst, off / m);
+        check(std::fabs(sum / n - .25) < .07 && worst < .35, "steps don't begin where the price is the one asked for"); check(off / m < .1, "it gets the price wrong");
+        mgpu::tiny::price q; for (int f = 0; f < 3000; ++f) q.learn(-30.0 + 3 * nd(rng), 25.0 + nd(rng), 24.0, .25); check(q.slope < .15 && q.room <= q.usual + q.LATER + 1e-9, "a queue that never ends lets it run away"); q.gap(); q.learn(5, 25, 24, .25); q.learn(-30, 500, 24, .25); check(q.slope == q.slope && q.room > -60 && q.room < 0, "nonsense gets in");
+    }
     {   // PK16, the tuner alone: pictures whose delay, idle time and evenness depend on the style, under noise as it was measured (2026-12-30)
         namespace T = mgpu::tiny; std::mt19937 rng(3); std::normal_distribution<double> nd;
         auto play = [&](T::tuner &u, const double (&delay)[4], const double (&idle)[4], double secs, double idle_all, unsigned &kept, unsigned &undone, unsigned &ended)

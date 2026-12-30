@@ -21,10 +21,10 @@
 // as much, so that one in LATE comes late. There is nothing to try and nothing to compare, and it is there within seconds of a new scene.
 //
 // THE QUEUE on the game's own card. Nobody sees it: the card begins with a frame while the game still records it, and the rule counts the wait as
-// part of what a frame needs, so it starts the next one early too and the queue stays. It shows in one place. Whether a step begins 34, 30 or 26 ms before the
-// frame before it is across the link makes no difference to when its own frame is - until a certain point, and from there on every ms costs one. Measured
-// 2026-12-30 (5120x2160, 23000 frames): the bend is at 17 to 20 ms, and four in five steps began before it, seven in ten by more than 3 ms. `bend` finds
-// that point while the game runs, and a step does not begin much before it (rule 3 in auto_cap.hpp).
+// part of what a frame needs, so it starts the next one early too and the queue stays. What it does show is a price: how much later a frame is across the link when
+// its step begins 1 ms later. 0 while there is a queue, 1 when there is none. The first try (PK19, 2.0-t15) looked for the one point where that changes and stayed
+// close to it. There is no such point: in 13 minutes of play the price went from 0.15 to 0.96 and back within a minute, and where it was high the first try gave
+// 1.4 ms per picture for 2.2 ms of delay. So now the price itself is measured (`price`, PK20), and steps begin where it is a quarter: rule 3 in auto_cap.hpp.
 //
 // THE TIMING. How much room both of these are left: LADDER. Which one is best depends on the game, the scene and the cards, and the simulator is too
 // kind to say. So it is tried. One change at a time - closer, more room, the forecast used or not - takes turns with what is in use, in blocks of
@@ -95,10 +95,10 @@ struct net
 
 // What it has done, for a person. A copy of this lies in the page of live_layout.hpp.
 enum : std::uint32_t { WATCHING = 0u, BETTER_ONE = 1u, RESTING = 2u };  // the forecast: learning beside the rule; closer than the rule, so it may be used; it was worse and waits
-struct style { double slack, draw, grace, early, spare; };                             // auto_cap.hpp: SLACK of the usual miss (0: the learned margin instead), DRAW, GRACE; ms a step may begin before the bend (0: that is not looked at);
+struct style { double slack, draw, grace, price, spare; };                             // auto_cap.hpp: SLACK of the usual miss (0: the learned margin instead), DRAW, GRACE; the price a later start may have (0: that is not looked at);
                                                                          // and ms a frame should be there before its copy has to begin
 constexpr unsigned STEPS = 4u, FORE = 4u, STYLES = 8u, CASES = 2u;        // style: a step of the ladder, + FORE when the forecast is used
-constexpr style LADDER[STEPS] = { { 1.25, .5, 8, 0, 0 }, { 0, .7, 6, 12, 4 }, { 0, .7, 6, 8, 2 }, { 0, .7, 6, 6, 0 } };      // 0: the rule alone
+constexpr style LADDER[STEPS] = { { 1.25, .5, 8, 0, 0 }, { 0, .7, 12, .12, 4 }, { 0, .7, 12, .25, 2 }, { 0, .7, 12, .4, 0 } };      // 0: the rule alone
 constexpr unsigned START = 6u;                                           // what a game begins with
 enum : unsigned { NEURAL_LIMIT = 0u, GAME_LIMIT = 1u };
 // What a style is judged by, ms per picture: the whole delay, from the start of a step to its picture being ready, and what is given for it. Until 2026-12-30 it was
@@ -111,8 +111,8 @@ enum : std::uint32_t { PASSED = 0u, FAILED = 1u, KEPT = 2u, DROPPED = 3u, UNDONE
 struct pacing                                    // FGPace=4 (steady_age.hpp): when pictures are shown
 {
     std::uint32_t on, goal, level, levels, changes;   // goal: 0 quick to 100 smooth; level: how much it waits, of `levels`
-    float off, delay, off_before, delay_before;       // ms: how far pictures are from their place and how long after being ready they are shown; the same with FGPhase=75
-    std::uint32_t rest;
+    float off, delay, off_before, delay_before;       // ms: how far pictures are from their place, and how much older than the newest step was when its picture was ready; the same with FGPhase=75
+    std::uint32_t moment;                             // PK20: where between two steps the generated picture is, in percent (0: not chosen)
 };
 struct change { std::uint32_t what, a, b, kase; float minute; sums d; };   // PASSED, FAILED: the forecast against the rule; d.delay, d.idle = how far off the rule and it were. KEPT, DROPPED, UNDONE: style b was tried against a; d = b less a
 struct facts
@@ -131,7 +131,7 @@ struct facts
     std::uint32_t last_kind; float last_pull;   // what moved that guess most, and by how much, ms
     change log[12];
     pacing show;
-    float margin, margin_rule, too_late, bend;        // ms: how long before the neural card is free a frame should be there, as learned and as the rule adds it up; the share of the last 400 or so that came too late; how long before the frame before it is there a step can begin (below 0) without being late (0: not known yet)
+    float margin, margin_rule, too_late, room, price;        // ms: how long before the neural card is free a frame should be there, as learned and as the rule adds it up; the share of the last 400 or so that came too late; where a step should begin, seen from the moment the frame before it is there (below 0: before it), and how many ms 1 ms later costs there (below 0: not known yet)
 };
 
 struct memory { std::uint32_t magic, numbers; std::uint64_t seen; std::uint32_t runs, sum, best[CASES]; float w[NUMBERS]; };   // what is kept from one run to the next. best: the style, and
@@ -162,6 +162,32 @@ struct bend
     bool known() const { return n >= FEW; }
     double at() const { return FROM + STEP * best; }
     double next(double x) const { const double past = x - at(); return usual[best] + (past > 0.0 ? past : 0.0); }       // from one frame's arrival to the next one's, whose step began at x
+};
+
+// THE PRICE of a later start, see above: how many ms later a frame is across the link when its step begins 1 ms later. 0: it only stood in a queue, so a later
+// start is free. 1: every ms is lost. It is measured all the time - from how much x and y differ from the last few frames, by least squares that forget
+// within some ten seconds - because it changes from scene to scene, from 0 to 0.9 within a minute. `room` is where a step should begin, seen from the moment
+// the frame before it is across the link; it moves slowly to where the price is the one that is asked for.
+struct price
+{
+    static const unsigned M = 5u, FEW = 150u; static constexpr double KEEP = 1.0 - 1.0 / 300.0, QUICK = 0.12, SLOW = 0.02, MOVE = 0.03, EARLIER = 6.0, LATER = 3.0;
+    double a[M][M] = {}, b[M] = {}, mx = 0.0, my = 0.0, mc = 0.0, usual = 0.0, px = 0.0, py = 0.0, slope = 0.5, room = 0.0; unsigned n = 0u;
+    static double held(double v, double most) { return v > most ? most : v < -most ? -most : v; }
+    void gap() { px = py = 0.0; }                          // a frame is missing: nothing to compare the next one with
+    void learn(double x, double y, double cpu, double goal)     // cpu: how long the frame before it took from its step to being handed over
+    {
+        if (y <= 0.0 || y > 60.0 || x > 0.0 || x < -80.0) { gap(); return; }
+        if (n++ == 0u) { mx = usual = room = x; my = y; mc = cpu; for (unsigned i = 0u; i < M; ++i) a[i][i] = 5.0; return; }
+        const double dx = held(x - mx, 15.0), dy = held(y - my, 8.0), f[M] = { 1.0, dx, px, py, held(cpu - mc, 10.0) };
+        for (unsigned i = 0u; i < M; ++i) { for (unsigned j = 0u; j < M; ++j) a[i][j] = a[i][j] * KEEP + f[i] * f[j]; a[i][i] += 0.01; b[i] = b[i] * KEEP + f[i] * dy; }
+        mx += QUICK * (x - mx); my += QUICK * (y - my); mc += QUICK * (cpu - mc); usual += SLOW * (x - usual); px = dx; py = dy;
+        double m[M][M + 1u]; for (unsigned i = 0u; i < M; ++i) { for (unsigned j = 0u; j < M; ++j) m[i][j] = a[i][j]; m[i][M] = b[i]; }
+        for (unsigned i = 0u; i < M; ++i) for (unsigned r = 0u; r < M; ++r) if (r != i) { const double q = m[r][i] / m[i][i]; for (unsigned j = i; j <= M; ++j) m[r][j] -= q * m[i][j]; }       // a is positive definite, so there is no need to swap rows
+        slope = m[1][M] / m[1][1]; slope = slope < 0.0 ? 0.0 : slope > 1.0 ? 1.0 : slope;
+        if (n < FEW) { room = usual; return; }
+        room += MOVE * (goal - slope); room = room < usual - EARLIER ? usual - EARLIER : room > usual + LATER ? usual + LATER : room;
+    }
+    bool known() const { return n >= FEW; }
 };
 
 // THE TIMING, see above. One number comes out: the style for the next step.
@@ -305,14 +331,14 @@ struct ai
     unsigned judged = 0u, wait = FIRST; tuner tune; double clock = 0.0;
 
     static constexpr double LATE = 4.0, PUSH = 0.1, LEAST = -8.0, MOST = 16.0, USUAL = 8.0;        // one frame in LATE may come too late; ms the margin moves for one that did not; its limits, and where it begins
-    double margin = USUAL, late = 0.0; bend queue;
+    double margin = USUAL, late = 0.0; bend queue; price later;
 
     void reset()                                            // a new stream: the times are void, what was learned is not
     {
         const bool o = on; const unsigned long long before = f.before + f.seen; const unsigned runs = f.runs;
         for (way &w : at) w = way{};
         newest = got = 0ull; processor = held = off0 = off1 = t0 = 0.0; miss = 1.0; judged = 0u; kept = 0u;
-        tune.reset(); clock = 0.0; const pacing keep = f.show; f = facts{}; f.show = keep; show(); f.before = before; f.runs = runs; on = o; if (margin < LEAST || margin > MOST) margin = USUAL; late = 0.0; queue = bend{}; wait = before != 0ull ? KNOWN : FIRST;
+        tune.reset(); clock = 0.0; const pacing keep = f.show; f = facts{}; f.show = keep; show(); f.before = before; f.runs = runs; on = o; if (margin < LEAST || margin > MOST) margin = USUAL; late = 0.0; queue = bend{}; later = price{}; wait = before != 0ull ? KNOWN : FIRST;
         if (before == 0ull) { mind.fresh(); for (unsigned i = 0u; i < NUMBERS; ++i) m1[i] = m2[i] = 0.0f; b1 = b2 = 1.0; }
     }
 
@@ -320,7 +346,7 @@ struct ai
     const way *find(unsigned long long s) const { const way &w = at[s % N]; return s != 0ull && w.seq == s ? &w : nullptr; }
 
     void note(const change &c) { change &l = f.log[f.changes % 12u]; ++f.changes; l = c; l.minute = (float)((clock - t0) / 60000.0); }
-    void show() { f.kase = tune.kase; f.using_now = tune.now; f.trying = tune.of[tune.kase].trial; f.control = tune.control ? 1u : 0u; for (unsigned i = 0u; i < CASES; ++i) f.best[i] = tune.of[i].best; f.brings = tune.whole.each(); f.pairs = (std::uint32_t)tune.whole.n; f.margin = (float)margin; f.too_late = (float)late; f.bend = queue.known() ? (float)queue.at() : 0.0f; }
+    void show() { f.kase = tune.kase; f.using_now = tune.now; f.trying = tune.of[tune.kase].trial; f.control = tune.control ? 1u : 0u; for (unsigned i = 0u; i < CASES; ++i) f.best[i] = tune.of[i].best; f.brings = tune.whole.each(); f.pairs = (std::uint32_t)tune.whole.n; f.margin = (float)margin; f.too_late = (float)late; f.room = later.known() ? (float)later.room : 0.0f; f.price = later.known() ? (float)later.slope : -1.0f; }
 
     // the neural card begins with step s at t, after it had nothing to do for `idle`. A frame that is not in `copy` ms before that keeps it waiting for its copy
     void taken(unsigned long long s, double t, double idle, double copy)
@@ -403,7 +429,11 @@ struct ai
         if (!on || s == 0ull || at[s % N].seq != s) return;
         way &w = at[s % N]; w.in = t; if (s > got) got = s;
         const double l = t - w.t;
-        if (const way *const b = find(s - 1ull)) if (b->in > 0.0 && w.said > 0.0 && b->t > 0.0 && w.t - b->t < 100.0) queue.learn(w.t - b->in, t - b->in);
+        if (const way *const b = find(s - 1ull); b != nullptr && b->in > 0.0 && w.said > 0.0 && b->said > 0.0 && b->t > 0.0 && w.t - b->t < 100.0)
+        {
+            const double goal = LADDER[tune.now % FORE].price; queue.learn(w.t - b->in, t - b->in); later.learn(w.t - b->in, t - b->in, b->said - b->t, goal > 0.0 ? goal : later.slope);
+        }
+        else later.gap();
         if (!w.ok || l <= 0.0 || l > 250.0 || std::fabs(l - w.rule) > 60.0) return;               // a hitch teaches nothing
         const double e0 = std::fabs(l - w.rule), e1 = std::fabs(l - w.own);
         ++judged; const double k = judged < 400u ? 1.0 / judged : 1.0 / 400.0;
