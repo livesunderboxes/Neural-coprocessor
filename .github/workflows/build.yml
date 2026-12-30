@@ -368,6 +368,10 @@ jobs:
           ahead_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX /I src tests\unpack_first_test.cpp src\unpack_first.cpp /Fe:unpack_first_test.exe /link d3d12.lib dxgi.lib || exit /b 1
           unpack_first_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /DNOMINMAX /I src tests\card_jobs_test.cpp src\card_jobs.cpp /Fe:card_jobs_test.exe /link d3d12.lib dxgi.lib || exit /b 1
+          card_jobs_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\steady_age_test.cpp /Fe:steady_age_test.exe || exit /b 1
+          steady_age_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_test.cpp /Fe:auto_cap_test.exe || exit /b 1
           auto_cap_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_live_test.cpp src\auto_cap.cpp src\cpu_place.cpp src\live_line.cpp /Fe:auto_cap_live_test.exe /link winmm.lib || exit /b 1

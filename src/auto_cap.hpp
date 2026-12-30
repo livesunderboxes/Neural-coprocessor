@@ -249,6 +249,8 @@ void began(unsigned long long f, double copy_ms);                // bridge threa
 void ended(unsigned long long f);                                // bridge thread: and is finished
 void pictured(unsigned long long f);                             // PK10, the pacing thread: its picture was ready before that
 void release();                                                  // where the stream is torn down
+double started(unsigned long long f);                            // PK17: when the step of frame f began, counter ms; 0 or less: not known
+void paced(const mgpu::tiny::pacing &p);                         // PK17, the presenting thread: for what TinyAI=1 tells
 // PK9 (FrameCapTick=1 beside FrameCapAuto=1). Called by tick_hook.cpp on the game's threads, from the game's own Reflex
 // markers. tick() returns when the game may start that step; from the moment twelve frames in a row are matched to their
 // steps, hold() no longer holds. Where the game sends no markers nothing changes.

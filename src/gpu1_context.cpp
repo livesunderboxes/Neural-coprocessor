@@ -60,6 +60,7 @@
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "ahead.hpp"      // PK10: ShowAhead=1. Off unless set
+#include "card_jobs.hpp"      // PK18: CardTimes=1
 #include "unpack_first.hpp"   // PK14: with ShowAhead=1, the unpacking in front of it
 #include "live_line.hpp"  // PK11: LiveTrace=1. Off unless set
 #include "live_layout.hpp"
@@ -2061,6 +2062,10 @@ bool present_frame(float r, float g, float b)
     hr = cl->Reset(allocator, nullptr);
     if (FAILED(hr))
         return fail("CommandList::Reset", static_cast<unsigned>(hr));
+    {   // PK18
+        ID3D12Device *jd = nullptr;
+        if (mgpu::jobs::shows() && SUCCEEDED(cl->GetDevice(IID_PPV_ARGS(&jd)))) { mgpu::jobs::show_begin(cl, jd, queue); jd->Release(); }
+    }
 
     // Gotcha 7: barriers are mandatory. PRESENT -> RENDER_TARGET before
     // the clear, RENDER_TARGET -> PRESENT after it. Omitting them is a
@@ -2383,6 +2388,7 @@ bool present_frame(float r, float g, float b)
         cl->ResourceBarrier(1, &barrier);
     }
 
+    mgpu::jobs::show_end(cl);   // PK18
     hr = cl->Close();
     if (FAILED(hr))
         return fail("Close", static_cast<unsigned>(hr));
@@ -12130,6 +12136,7 @@ namespace {
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
         mgpu::unpackfirst::release();   // PK14: before what its lists use
+        mgpu::jobs::release();          // PK18: every list of the frame has run
         mgpu::pack::dec_release();   // PK1: same point, same reason
         mgpu::lanes::dec_release();  // PK5: same point, same reason
         mgpu::lanedump::release();   // PK4: same point, same reason
@@ -22168,6 +22175,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                     mgpu::diag::info(cl2);
                 }
             }
+            if (SUCCEEDED(h)) mgpu::jobs::arm(s.nq, s.cq_ts_ok ? s.cq : nullptr, ini_read_sr_int("CardTimes", 0, 0, 1) == 1);   // PK18
             // PK1: both halves or neither. Nothing has been produced yet, so the staging ring can simply be built again raw.
             // PK5 is decided with it: the two are independent, and one of them failing leaves the other as it is.
             const bool pk_enc = SUCCEEDED(h) && mgpu::pack::enc_active(), lanes_enc = SUCCEEDED(h) && mgpu::lanes::enc_active();
@@ -24152,6 +24160,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                                      / (double)s.cq_ts_freq;
                     s.cq_ts_sum += cms;
                     s.ll_copy_ms = cms;   // R343: the latch's copy estimate
+                    mgpu::jobs::copied(mk[1]);   // PK18
                     s.pk4_copy += cms; ++s.pk4_copy_n;   // PK4
                     if (cms < s.cq_ts_min) s.cq_ts_min = cms;
                     if (cms > s.cq_ts_max) s.cq_ts_max = cms;
@@ -25037,6 +25046,7 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     pk13_read(s);
     ID3D12GraphicsCommandList *const cl = mgpu::fgahead::begin();
     if (cl == nullptr) return no(nullptr);
+    mgpu::jobs::at(cl, mgpu::jobs::AHEAD0);   // PK18
     const D3D12_RESOURCE_STATES C = D3D12_RESOURCE_STATE_COMMON, R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     ID3D12Resource *const mv = mvec_here ? s.tex_mvec_r[ii] : nullptr, *const dp = depth_here ? s.tex_depth[ii] : nullptr;
     // f's textures rest in COMMON after the copy queue; f's own list finds them there again
@@ -25054,14 +25064,16 @@ static bool pk10_show_ahead(stream_state &s, unsigned npass, bool use_cq, unsign
     float ux = 0.0f, uy = 0.0f;
     mgpu::fg::vector_unit(ux, uy);
     const bool made = mgpu::ahead::record(cl, k, s.tex_in[ii], mv, ux * el, uy * el, ii);
-    if (made) mgpu::fg::record(cl, mgpu::ahead::out(), mv, dp, el, f);
+    if (made) { mgpu::jobs::at(cl, mgpu::jobs::AHEAD1); mgpu::fg::record(cl, mgpu::ahead::out(), mv, dp, el, f); mgpu::jobs::at(cl, mgpu::jobs::FRAMES1); }   // PK18
     if (mw != nullptr) barrier(cl, mw, R, C);
     if (dw != nullptr) barrier(cl, dw, R, C);
     if (dp != nullptr) barrier(cl, dp, R, C);
     if (mv != nullptr) barrier(cl, mv, R, C);
     barrier(cl, s.tex_in[ii], R, C);
-    if (!made) { mgpu::fgahead::cancel(); return no("the vectors are in a format it does not read"); }
+    if (!made) { mgpu::jobs::unmade(mgpu::jobs::AHEAD0, mgpu::jobs::AHEAD0); mgpu::fgahead::cancel(); return no("the vectors are in a format it does not read"); }
+    mgpu::jobs::handed();   // PK18
     const unsigned long long v = mgpu::fgahead::submit(s.cqf, f);
+    if (v == 0ull) { mgpu::jobs::unmade(mgpu::jobs::AHEAD0, mgpu::jobs::AHEAD1); mgpu::jobs::unmade(mgpu::jobs::FRAMES1, mgpu::jobs::FRAMES1); }
     mgpu::ahead::sent(f, v);                                                     // PK13
     (void)mgpu::fg::carried(v, f);                                               // false: record() had no free set, the picture on screen stays
     if (++s.ahead_n == 1ull)
@@ -25888,6 +25900,7 @@ void stream_poll()
         if (SUCCEEDED(h))
         {
             if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            mgpu::jobs::frame(); if (run_nr) mgpu::jobs::at(s.nl, mgpu::jobs::LIST0);   // PK18
 
             s.nl->CopyBufferRegion(s.nseal, (UINT64)slot * SEAL_STRIDE,
                                    s.nxfer, slot_off, sizeof(MgpuSeal));
@@ -25925,6 +25938,7 @@ void stream_poll()
                 // leaves it where the barrier below would.
                 // PK14: a frame that is shown ahead has to be unpacked before that list runs, and this one runs behind it.
                 ID3D12GraphicsCommandList *const first = s.ahead_on && use_cq && s.cqf != nullptr && (s.pack_on || s.lanes_on) ? mgpu::unpackfirst::begin(s.nq) : nullptr;
+                if (first != nullptr) mgpu::jobs::at(first, mgpu::jobs::UNPACK0);   // PK18
                 if (s.pack_on) mgpu::pack::dec_record(first != nullptr ? first : s.nl, ii, s.tex_in[ii], f, (unsigned long long)s.ts_freq);
                 // THE BEFORE-STATE, AND WHY IT IS NOT ONE CONSTANT.
                 //   use_cq        : COMMON. The copy queue's submission decayed
@@ -25969,6 +25983,7 @@ void stream_poll()
                     const D3D12_RESOURCE_STATES C = D3D12_RESOURCE_STATE_COMMON, R = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                     ID3D12Resource *const t[3] = { s.pack_on ? s.tex_in[ii] : nullptr, s.lanes_on && depth_here ? s.tex_depth[ii] : nullptr, s.lanes_on && lane_mv ? s.tex_mvec_r[ii] : nullptr };
                     for (ID3D12Resource *r : t) if (r != nullptr) barrier(first, r, R, C);
+                    mgpu::jobs::at(first, mgpu::jobs::UNPACK1); mgpu::jobs::handed();   // PK18
                     if (mgpu::unpackfirst::submit(s.cqf, f))
                     {
                         s.unpacked_f = f;
@@ -25976,6 +25991,7 @@ void stream_poll()
                     }
                     else
                     {   // it never ran: here, as without ShowAhead
+                        mgpu::jobs::unmade(mgpu::jobs::UNPACK0, mgpu::jobs::UNPACK1);
                         if (s.pack_on) mgpu::pack::dec_record(s.nl, ii, s.tex_in[ii], f, (unsigned long long)s.ts_freq);
                         if (s.lanes_on && (depth_here || lane_mv)) mgpu::lanes::dec_record(s.nl, ii, t[1], t[2], f, (unsigned long long)s.ts_freq);
                     }
@@ -26881,6 +26897,7 @@ void stream_poll()
                 }
 
                 if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 2);
+                if (run_nr) mgpu::jobs::at(s.nl, mgpu::jobs::MODEL0);   // PK18
 
                 // ---- P6.0: the pass chain ----
                 //
@@ -28402,6 +28419,7 @@ void stream_poll()
                 }
 
                 if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                if (run_nr) mgpu::jobs::at(s.nl, mgpu::jobs::MODEL1);   // PK18
 
                 // ---- the readback probe's per-frame hook -------------------------
                 // Runs in EVERY configuration, not just ours: collect the pair recorded
@@ -28443,6 +28461,7 @@ void stream_poll()
                         {
                             if (use_cq && s.cqf != nullptr) (void)s.nq->Wait(s.cqf, (UINT64)f);
                             ID3D12CommandList *const first[1] = { s.nl };
+                            mgpu::jobs::handed();   // PK18
                             s.nq->ExecuteCommandLists(1, first);
                             pk8_sent = true;
                             QueryPerformanceCounter(&pk8_t1);
@@ -28563,6 +28582,7 @@ void stream_poll()
             // Resolve after every mark is written, never before: the resolve
             // reads the heap on the GPU timeline and a mark recorded after it
             // would not be in the buffer we map.
+            if (run_nr) { mgpu::jobs::at(s.nl, mgpu::jobs::LIST1); mgpu::jobs::resolve(s.nl); }   // PK18
             if (s.ts_ok && run_nr)
                 s.nl->ResolveQueryData(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 0,
                                        stream_state::TS_MARKS, s.tsread, 0);
@@ -28580,6 +28600,7 @@ void stream_poll()
             if (mgpu::t119::perf_active()) mgpu::perf::job_recorded();   // R300e1
             if (use_cq && s.cqf != nullptr && !pk8_sent) (void)s.nq->Wait(s.cqf, (UINT64)f);   // PK8: the first half waited
             ID3D12CommandList *const ls[1] = { s.nl };
+            mgpu::jobs::handed();   // PK18
             s.nq->ExecuteCommandLists(1, ls);
             ++s.nf_value;
             h = s.nq->Signal(s.nf, s.nf_value);
@@ -28623,7 +28644,7 @@ void stream_poll()
                     lk.lock();
                     r388_hold.begin();
                 }
-                if (run_nr && wr == WAIT_OBJECT_0) { mgpu::autocap::ended(f); mgpu::lanedump::finished(f); mgpu::live::mark(mgpu::live::DONE, f); }   // PK3, PK4, PK11
+                if (run_nr && wr == WAIT_OBJECT_0) { mgpu::jobs::seen(); mgpu::autocap::ended(f); mgpu::lanedump::finished(f); mgpu::live::mark(mgpu::live::DONE, f); }   // PK3, PK4, PK11
                 if (mgpu::t119::perf_active()) mgpu::perf::job_done();   // R300e1
                 if (wr != WAIT_OBJECT_0)
                 {
@@ -28646,6 +28667,7 @@ void stream_poll()
 
         // D1: one checker, two callers. See seal_consume.
         seal_consume(s, f, slot, run_nr, use_cq, ii);
+        if (run_nr) mgpu::jobs::done();   // PK18
         s.consumed = f;
         if (mgpu::t119::perf_active()) { mgpu::perf::job_end(s.produced); mgpu::perf::periodic(s.consumed); }   // R300e1
     }

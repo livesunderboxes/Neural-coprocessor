@@ -49,6 +49,7 @@ namespace mgpu::t119
     int  frame_cap();            // its value (0 = off)
     bool frame_cap_auto();       // PK3 (FrameCapAuto=1): the game starts a frame when the neural card is nearly ready for it (auto_cap.hpp)
     bool step_even();            // PK12 (StepEven=1, with FrameCapTick=1): the held steps keep an even rhythm (auto_cap.hpp)
+    int tiny_goal();             // PK17 (TinyGoal=0..100, with FGPace=4 and TinyAI=1): 0 pictures as soon as they are ready, 100 as evenly as possible (steady_age.hpp)
     bool tiny_ai();              // PK16 (TinyAI=1, with FrameCapTick=1): the hold learns while the game runs (tiny_ai.hpp)
     bool frame_cap_tick();       // PK9 (FrameCapTick=1, with FrameCapAuto=1): held where the game starts a step, by its Reflex markers (tick_hook.hpp)
     bool frame_cap_after();      // PK2 (FrameCapAfter=1): the cap sleeps after the frame was presented and announced, not before

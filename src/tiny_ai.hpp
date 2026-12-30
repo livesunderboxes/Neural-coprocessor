@@ -94,6 +94,12 @@ struct sums { float waits, idle, off, uneven; };     // how long a frame stood i
                                                      // had nothing to do; how far the world's step is from the picture's; one picture's time from the next one's
 inline float cost(const sums &s) { return s.waits + 2.0f * s.idle + 1.5f * s.off + 1.5f * s.uneven; }   // at 40 fps one frame a second is worth 1.3 ms of delay
 enum : std::uint32_t { PASSED = 0u, FAILED = 1u, KEPT = 2u, DROPPED = 3u, UNDONE = 4u };
+struct pacing                                    // FGPace=4 (steady_age.hpp): when pictures are shown
+{
+    std::uint32_t on, goal, level, levels, changes;   // goal: 0 quick to 100 smooth; level: how much it waits, of `levels`
+    float off, delay, off_before, delay_before;       // ms: how far pictures are from their place and how long after being ready they are shown; the same with FGPhase=75
+    std::uint32_t rest;
+};
 struct change { std::uint32_t what, a, b, kase; float minute; sums d; };   // PASSED, FAILED: the forecast against the rule; d.waits, d.idle = how far off the rule and it were. KEPT, DROPPED, UNDONE: style b was tried against a; d = b less a
 struct facts
 {
@@ -110,6 +116,7 @@ struct facts
     float last_rule, last_own, last_real;       // the frame that arrived last: both guesses, and what it took
     std::uint32_t last_kind; float last_pull;   // what moved that guess most, and by how much, ms
     change log[12];
+    pacing show;
 };
 
 struct memory { std::uint32_t magic, numbers; std::uint64_t seen; std::uint32_t runs, sum, best[CASES]; float w[NUMBERS]; };   // what is kept from one run to the next
@@ -253,7 +260,7 @@ struct ai
         const bool o = on; const unsigned long long before = f.before + f.seen; const unsigned runs = f.runs;
         for (way &w : at) w = way{};
         newest = got = 0ull; processor = held = off0 = off1 = t0 = 0.0; miss = 1.0; judged = 0u; kept = 0u;
-        tune.reset(); clock = 0.0; f = facts{}; show(); f.before = before; f.runs = runs; on = o; wait = before != 0ull ? KNOWN : FIRST;
+        tune.reset(); clock = 0.0; const pacing keep = f.show; f = facts{}; f.show = keep; show(); f.before = before; f.runs = runs; on = o; wait = before != 0ull ? KNOWN : FIRST;
         if (before == 0ull) { mind.fresh(); for (unsigned i = 0u; i < NUMBERS; ++i) m1[i] = m2[i] = 0.0f; b1 = b2 = 1.0; }
     }
 

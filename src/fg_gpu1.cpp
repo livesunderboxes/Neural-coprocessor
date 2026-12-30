@@ -23,6 +23,8 @@
 #include "mgpu_ini_parser.hpp"
 #include "../ext/ngx/nvsdk_ngx.h"
 #include "chain_colour_space.hpp"   // PK3: game_is_pq
+#include "steady_age.hpp"  // PK17: FGPace=4
+#include "t119_keys.hpp"
 #include "fg_pace.hpp"    // R372: pacing rules beyond the 0.5.1 one (pure logic; tests/fg_pace_test.cpp)
 #include "fg_instr.hpp"   // R371: read-only instruments (FGInstr=1)
 #include "fg_forward.hpp" // R396: the forward warp as the generator (FrameGen=5)
@@ -82,7 +84,8 @@ arm_info g_i{};
 float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
 bool g_invert = false, g_pace = true;
 // R371 / R372 / R373 (0.5.1 discovery). Every key absent = the 0.5.1 path, byte for byte.
-std::atomic<int> g_pace_mode{1};       // FGPace: 0 no wait, 1 the 0.5.1 rule (per pair), 2 clock on scene time, 3 absolute clock (compare only)
+mgpu::steady::pacer g_steady; unsigned g_steady_n = 0u;   // PK17: the presenting thread only (no such thread exists where the arm resets them)
+std::atomic<int> g_pace_mode{1};       // FGPace: 0 no wait, 1 the 0.5.1 rule (per pair), 2 clock on scene time, 3 absolute clock (compare only), 4 steady_age.hpp
 unsigned g_mult_req = 2u;              // FGMulti as read (2..4)
 unsigned g_mult_armed = 2u;            // FGMulti at the arm: in-between textures made per set = this - 1
 std::atomic<unsigned> g_mult{2u};      // FGMulti in use (<= armed); live with FGLive=1
@@ -259,7 +262,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     g_hdr_follow = fkey("HdrFollow", 0.0f, 0.0f, 1.0f) == 1.0f;   // PK3
     g_clk.share = (double)fkey("FGCushion", 100.0f, 0.0f, 100.0f) / 100.0;   // PK2: absent = 100, the landed rule. No pacing thread exists here
     {   // R371 / R372 / R373: absent = the 0.5.1 values (FGPace 1, FGMulti 2, no live re-read, no instruments)
-        int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
+        int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 4) pm = 1;
         g_pace_mode.store(pm, std::memory_order_relaxed);
         const char *fm = mgpu::config::find(buf.data(), got, "FGMulti");
         int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 2 || mu > 4) mu = 2;
@@ -702,6 +705,25 @@ void wait_until(const LARGE_INTEGER &t0, double ms)
 // R372 / R373 (0.5.1 discovery): present one pair by a rule other than the 0.5.1 one. Called by the pacing
 // thread only when job.alt is true. Every frame goes through present_frame exactly like the 0.5.1 block;
 // only WHEN each one is shown differs. The rules themselves are fg_pace.hpp (no Windows in them).
+// PK17: what the pacing does, for TinyAI's summary on every pair and for the log every 1200
+void pk17_tell(bool stepped)
+{
+    const mgpu::steady::score a = g_steady.own.now(), b = g_steady.before.now();
+    if (stepped)
+    {
+        mgpu::tiny::pacing p{}; p.on = 1u; p.goal = (std::uint32_t)(g_steady.goal < 0.0 ? 0.0 : g_steady.goal); p.level = g_steady.pick; p.levels = mgpu::steady::LEVELS; p.changes = g_steady.changes;
+        p.off = (float)a.off; p.delay = (float)a.delay; p.off_before = (float)b.off; p.delay_before = (float)b.delay;
+        mgpu::autocap::paced(p);
+    }
+    if (++g_steady_n < 1200u) return;
+    g_steady_n = 0u;
+    char l[420];
+    if (g_steady.follow == 0ull) snprintf(l, sizeof l, "[MGPU][PK17] FGPace=4: this game's steps are not known (no Reflex marks), so the pictures of a pair are spread evenly.");
+    else snprintf(l, sizeof l, "[MGPU][PK17] FGPace=4, goal %d: pictures are %.2f ms from their place and shown %.2f ms after they are ready, on average | with FGPhase=75 it would be %.2f and %.2f | level %u of %u, changed %u time(s) | "
+                  "a pair needs %.1f ms, which varies by %.1f", (int)g_steady.goal, a.off, a.delay, b.off, b.delay, g_steady.pick + 1u, mgpu::steady::LEVELS, g_steady.changes, g_steady.mean, g_steady.dev);
+    mgpu::diag::info(l);
+}
+
 bool r372_present_job(const job_t &job, UINT64 &fv)
 {
     LARGE_INTEGER fq{};
@@ -728,6 +750,13 @@ bool r372_present_job(const job_t &job, UINT64 &fv)
     const double t0 = (double)job.t0.QuadPart * k;
     const double ema = (job.ema_ms > 0.0) ? job.ema_ms : 16.0;
     if (k <= 0.0) return mgpu::fgpace::pair_relative(t0, 0.0, n, wait_abs, present);
+    if (job.pace == 4 && !job.lim && n < mgpu::steady::MOST)
+    {   // PK17: each picture the same time after the moment it shows
+        double at[mgpu::steady::MOST]; const bool stepped = g_steady.plan(t0, mgpu::autocap::started(job.frame), n, at);
+        pk17_tell(stepped);
+        for (unsigned i = 0; i <= n; ++i) { wait_abs(at[i]); if (!present(i)) return false; }
+        return true;
+    }
     // R390 / R391 with the per-pair rule (FGPace 0 / 1): the pair starts at its hand-over, as the 0.5.1 rule does; the
     // frames chosen for it are step_ms apart; with nothing to show the real frame goes out at once.
     if (job.lim && job.pace <= 1) return mgpu::fgpace::pair_relative(t0, (job.pace == 0) ? 0.0 : job.step_ms, n, wait_abs, present);
@@ -767,7 +796,7 @@ void r372_read_live()
     if (got > mgpu::config::MAX_BYTES) return;
     buf[got] = '\0';
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");
-    int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
+    int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 4) pm = 1;
     const char *fm = mgpu::config::find(buf.data(), got, "FGMulti");
     int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 2 || mu > 4) mu = 2;
     if ((unsigned)mu > g_mult_armed) mu = (int)g_mult_armed;
@@ -1047,6 +1076,8 @@ bool arm(const arm_info &i)
                          "do not change within an arm). Absent: each paced present takes the stream lock twice and queues "
                          "behind the bridge thread while it records its pass. Read the [R371] line (FGInstr=1): the "
                          "presenting thread's wait for the stream lock.");
+    g_steady.goal = mgpu::t119::tiny_ai() ? (double)mgpu::t119::tiny_goal() : -1.0; g_steady.reset(); g_steady_n = 0u;   // PK17
+    if (g_pace_mode.load(std::memory_order_relaxed) == 4) mgpu::diag::info("[MGPU][PK17] FGPace=4: every picture is shown the same time after the moment it shows. Needs FrameCapTick=1 and a game with Reflex.");
     g_scene.reset(); g_clk.reset(); g_clk.clear_counts(); g_abs.reset(); g_abs.clear_counts(); g_r372_alt_jobs = 0ull;   // R372 (no pacing thread exists here: release() joined it)
     g_thread_failed.store(false);
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;

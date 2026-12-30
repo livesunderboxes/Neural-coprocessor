@@ -364,6 +364,20 @@ void pictured(unsigned long long f)
     if (age > 0.0 && age < 500.0) { g_age_sum += age; ++g_age_n; }
 }
 
+double started(unsigned long long f)
+{
+    if (!g_on.load(std::memory_order_relaxed)) return 0.0;
+    std::lock_guard<std::mutex> lk(g_m);
+    return g_t.start(f);
+}
+
+void paced(const mgpu::tiny::pacing &p)
+{
+    if (!g_on.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(g_m);
+    if (g_own.on) g_own.f.show = p;
+}
+
 void release()
 {
     g_on.store(false, std::memory_order_release);
