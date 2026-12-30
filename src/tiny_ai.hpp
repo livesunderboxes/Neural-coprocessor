@@ -98,7 +98,7 @@ enum : std::uint32_t { WATCHING = 0u, BETTER_ONE = 1u, RESTING = 2u };  // the f
 struct style { double slack, draw, grace, early, spare; };                             // auto_cap.hpp: SLACK of the usual miss (0: the learned margin instead), DRAW, GRACE; ms a step may begin before the bend (0: that is not looked at);
                                                                          // and ms a frame should be there before its copy has to begin
 constexpr unsigned STEPS = 4u, FORE = 4u, STYLES = 8u, CASES = 2u;        // style: a step of the ladder, + FORE when the forecast is used
-constexpr style LADDER[STEPS] = { { 1.25, .5, 8, 0, 0 }, { 0, .7, 6, 12, 4 }, { 0, .7, 6, 8, 2 }, { 0, .7, 6, 5, 0 } };      // 0: the rule alone
+constexpr style LADDER[STEPS] = { { 1.25, .5, 8, 0, 0 }, { 0, .7, 6, 12, 4 }, { 0, .7, 6, 8, 2 }, { 0, .7, 6, 6, 0 } };      // 0: the rule alone
 constexpr unsigned START = 6u;                                           // what a game begins with
 enum : unsigned { NEURAL_LIMIT = 0u, GAME_LIMIT = 1u };
 // What a style is judged by, ms per picture: the whole delay, from the start of a step to its picture being ready, and what is given for it. Until 2026-12-30 it was
@@ -183,6 +183,7 @@ struct tuner
             part[0] += a.delay - b.delay; part[1] += a.idle - b.idle; part[2] += a.off - b.off; part[3] += a.uneven - b.uneven; part[4] += a.every - b.every;
         }
         double sure() const { return n < 2.0 ? 0.0 : mean / std::sqrt(var / (n - 1.0) / n + 1e-6); }
+        double bar() const { return CLEAR * std::sqrt(1.0 + 30.0 / (n + 1.0)); }      // it is asked after every pair, so chance has many tries: more is wanted of the early ones
         sums each() const { const double k = n > 0.0 ? 1.0 / n : 0.0; return { (float)(part[0] * k), (float)(part[1] * k), (float)(part[2] * k), (float)(part[3] * k), (float)(part[4] * k) }; }
     };
     struct scene                                           // what is known of one case. It waits while the other one is on
@@ -246,7 +247,7 @@ struct tuner
         {
             const sums both = { .5f * (usual.delay + s.delay), .5f * (usual.idle + s.idle), .5f * (usual.off + s.off), .5f * (usual.uneven + s.uneven), .5f * (usual.every + s.every) };
             k.alone.add(both, rule); whole.add(both, rule);
-            if (k.alone.n >= (double)FEW && k.alone.mean > WORTH && k.alone.sure() > CLEAR)
+            if (k.alone.n >= (double)FEW && k.alone.mean > WORTH && k.alone.sure() > k.alone.bar())
             {   // it is worse than the rule alone
                 out = { UNDONE, 0u, k.best, kase, 0.0f, k.alone.each() }; k.best = 0u; k.vain = 0u; k.move = CLOSER; k.alone = tally{}; drop(k); said = 1u + UNDONE;
             }
@@ -259,7 +260,7 @@ struct tuner
             else
             {
                 k.test.add(tried ? s : k.first, tried ? k.first : s); k.have = false;
-                const tally &d = k.test; const double z = d.sure(); const bool yes = d.n >= (double)FEW && d.mean < -WORTH && z < -CLEAR, no = d.n >= (double)FEW && d.mean > 0.0 && z > 1.0;
+                const tally &d = k.test; const double z = d.sure(); const bool yes = d.n >= (double)FEW && d.mean < -WORTH && z < -d.bar(), no = d.n >= (double)FEW && d.mean > 0.0 && z > 1.0;
                 if (yes || no || d.n >= (double)MANY)
                 {
                     out = { yes ? KEPT : DROPPED, k.other, k.trial - 1u, kase, 0.0f, d.each() };
@@ -280,7 +281,7 @@ struct tuner
                 drop(k); k.other = b; k.trial = 1u + to; break;
             }
         }
-        const bool clear = k.alone.n >= (double)FEW && std::fabs(k.alone.sure()) > CLEAR;
+        const bool clear = k.alone.n >= (double)FEW && std::fabs(k.alone.sure()) > k.alone.bar();
         if (have_usual && plain(k.best) != 0u && (k.trial == 0u || (k.turn == 0u && !k.have)) && k.since >= (clear || k.alone.n > (double)MANY ? RARELY : OFTEN)) { k.since = 0u; control = true; }
         choose(); return said;
     }
