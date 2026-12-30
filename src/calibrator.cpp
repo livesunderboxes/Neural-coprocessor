@@ -59,6 +59,7 @@
 #include "../ext/ngx/nvsdk_ngx.h"
 #include "../ext/ngx/nvsdk_ngx_defs_dlssg.h"   // D2.0 NR step one: frame generation's public parameter names
 #include "depth_src.hpp"   // R376: the game's own depth at the DLSS evaluate. Off unless DepthSource=1
+#include "gpu1_context.hpp"   // PK21: own_begin, own_end
 
 namespace mgpu
 {
@@ -721,7 +722,9 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
             // make auto identical to on and there would be no fallback, just
             // a second name for the same setting.
             const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
-            if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
+            const bool pk21 = cl != nullptr && g_mvec_hook_fn != nullptr && g_handle_known.load(std::memory_order_relaxed) &&
+                              is_latched_scene_handle((unsigned long long)(uintptr_t)h) && mgpu::gpu1::own_begin();   // PK21 (MVecOwn=1): this call's vectors, for this call's frame
+            if ((ec == 1 || pk21) && cl != nullptr && g_mvec_hook_fn != nullptr)
             {
                 // ---- R106b: ONCE PER FRAME, AND ONLY THE SUPERSAMPLING
                 //      FEATURE. THIS IS WHAT WAS CORRUPTING THE PICTURE ----
@@ -752,7 +755,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                     g_handle_known.load(std::memory_order_relaxed) &&
                     is_latched_scene_handle((unsigned long long)(uintptr_t)h);
 
-                if (!sr_ok || g_eval_last_frame == fr)
+                if (!sr_ok || (g_eval_last_frame == fr && !pk21))
                 {
                     g_eval_skips.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -792,6 +795,8 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                 }
                 }
             }
+
+            if (pk21) mgpu::gpu1::own_end();
 
             // R376 (0.5.1 discovery; DepthSource=1 only - absent: one relaxed load). The game's own depth, copied
             // at the same evaluate and under the same two guards as the vectors above (a latched scene handle,

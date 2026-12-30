@@ -430,6 +430,10 @@ void r315_note(int on, unsigned long long fires);
 // R315b (value 2): the judge's phase (0 window, 1 the tail carries, 2 the transition carries) and the
 // scope dllmain sets around the probe's tail copy.
 int  r315_phase();
+// PK21 (MVecOwn=1; frame_own.hpp): around the copy at a DLSS call, and what dllmain asks when a frame is handed over.
+bool own_begin();
+void own_end();
+int  own_next();
 void r315_tail_scope(bool on);
 // R323 (HistoryGate=1): dllmain's per-game-frame fact - the game's own DLSS evaluated for this frame
 // (1), did not (0), no table to tell (-1). history_gate(): the key, read at arm (one relaxed load).

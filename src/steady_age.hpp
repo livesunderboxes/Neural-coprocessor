@@ -19,6 +19,7 @@
 // quarter - and one picture then stays up longer than the other, which looks like fewer pictures. So a third thing counts: how long a picture is seen
 // (hold). At 37 frames a second, for the same evenness: the middle +13.5 ms, 13.5 ms seen; two thirds +9 and 15; three quarters +7 and 17.
 // Replayed (23000 frames, 2026-12-29) against FGPhase=75 by the old rule, 3.3 ms from their place: the middle 2.25 ms and +6.8; two thirds 2.24 and +2.3; three quarters 2.26 and +0.2.
+// What is asked for: three quarters at goal 0, two thirds at 25, the middle from 50 on.
 //
 // Milliseconds on the caller's clock. No Windows and no graphics card in here (tests/steady_age_test.cpp).
 
@@ -62,7 +63,7 @@ struct pacer
     double goal = -1.0;                                    // 0 to 100; below 0: the level is fixed
 
     void reset() { const double g = goal; const bool c = choice; *this = pacer{}; goal = g; choice = c && g >= 0.0; if (choice) { double b = 1e9; for (unsigned i = 0u; i < PHASES; ++i) { const double e = 27.0, p = PHASE[i], v = (1.0 - p) * e + seen(g) * e * (p * p + (1.0 - p) * (1.0 - p)); if (v < b) { b = v; ph = i; } } } }
-    static double seen(double g) { return 0.6 * std::pow(8.0, (g < 0.0 ? 0.0 : g > 100.0 ? 100.0 : g) / 100.0); }          // what a ms longer on the screen costs: 0.6 to 4.8
+    static double seen(double g) { g = g < 0.0 ? 0.0 : g > 100.0 ? 100.0 : g; return 0.5 + 0.04 * g + 0.00025 * g * g; }          // what a ms longer on the screen costs: 0.5 to 7. The run of 2026-12-30 11:54 had two thirds at the middle goal, 19 ms and 9 ms on the screen in turn, and that was seen: from there on it is halfway
     static double weight(double g) { g = g < 0.0 ? 0.0 : g > 100.0 ? 100.0 : g; return 1.1 * std::pow(8.0, g / 100.0); }   // 1.1 to 8.8
 
     static void place(double wait, const double *shows, unsigned m, double ready, double limit, double after, double *t)
@@ -126,7 +127,7 @@ struct pacer
         return true;
     }
 
-    double cost(unsigned q, unsigned l) const { const score s = at[q][l].now(); return s.delay + (choice ? 0.55 * weight(goal) * s.off + seen(goal) * (s.hold - 0.5 * every) : weight(goal) * s.off); }
+    double cost(unsigned q, unsigned l) const { const score s = at[q][l].now(); return s.delay + (choice ? 0.25 * weight(goal) * s.off + seen(goal) * (s.hold - 0.5 * every) : weight(goal) * s.off); }
     double asked() const { return choice ? PHASE[ph] : 0.0; }                      // the moment to ask the generator for; 0: not up to this
 
     void choose()

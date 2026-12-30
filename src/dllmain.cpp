@@ -4420,7 +4420,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
     // and for the history gate (HistoryGate=1); -1 while the title has no table. Neither key: no read.
     const bool r315_two = rt_is_game && mgpu::probe::mvec_barrier_source() == 2 && mgpu::gpu1::stream_producing();
     const bool gate_on  = rt_is_game && mgpu::gpu1::history_gate() != 0;
-    bool r315_evaluated = false;
+    bool r315_evaluated = false; int pk21 = -1;
     if (r315_two || gate_on)
     {
         static unsigned long long r315_evals_seen = 0ull;
@@ -4429,6 +4429,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
         const unsigned long long r315_evals_now = have_t ? r315_t.evals : r315_evals_seen;
         r315_evaluated = (r315_evals_now != r315_evals_seen);
         r315_evals_seen = r315_evals_now;
+        pk21 = mgpu::gpu1::own_next(); if (pk21 >= 0) r315_evaluated = pk21 == 1;   // the calls are counted by frame, not between two of them
         if (gate_on)
         {   // R382a (N01950's design): an FSR contract publish is this frame's hand-off to the gate as a DLSS
             // evaluate is. Counted apart, so it never starts the tail copy below. Without FfxHook the count stays 0.
@@ -4446,7 +4447,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
         // R315b fix 2: the tail copy only on a frame where the game evaluated DLSS. A menu, a loading
         // screen or a cutscene without DLSS records no barriers and delivers nothing - the seal goes
         // out without vectors, exactly as the transition route behaves there.
-        if (ph != 2 && r315_evaluated)
+        if (ph != 2 && r315_evaluated && pk21 < 0)   // PK21: the vectors are there since the DLSS call
         {
             mgpu::gpu1::r315_tail_scope(true);
             mgpu::probe::r315_tail_copy(cmd_list);

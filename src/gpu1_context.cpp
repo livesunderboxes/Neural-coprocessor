@@ -75,6 +75,7 @@
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
 #include "alt_ngx_hook.hpp"   // R382: is N01950's contract path in use (NgxHook / FfxHook)
 #include "alt_ffx_hook.hpp"
+#include "frame_own.hpp"   // PK21: which frame a DLSS call is for. Off unless MVecOwn=1
 #include "sl_camera.hpp"   // R379: stamps each seal with the game's newest camera block. Off unless FGCamera=1
 #include "depth_src.hpp"   // R376: the game's own depth as a lane source. Off unless DepthSource=1|2|3
 #include "present_wait.hpp"   // R375: waitable present chain, frame latency 1 (Zhizhen's LP1). Off unless PresentLatency1=1
@@ -639,6 +640,8 @@ static std::atomic<int> g_hist_gate{0};
 void note_game_dlss(int evaluated) { g_game_dlss.store(evaluated, std::memory_order_relaxed); }
 int  history_gate() { return g_hist_gate.load(std::memory_order_relaxed); }
 static thread_local bool t_r315_tail = false;
+// PK21 (MVecOwn=1; frame_own.hpp). The game's threads: the one that calls DLSS, and the one that hands the frame over.
+static thread_local unsigned long long t_own_frame = 0ull;
 int  r315_phase() { return g_r315_phase.load(std::memory_order_relaxed); }
 void r315_tail_scope(bool on) { t_r315_tail = on; }
 void r312_set_target(unsigned w, unsigned h, unsigned fmt)
@@ -10350,6 +10353,7 @@ namespace
         // Made atomic, they need no lock at all, and the small mutex below is
         // left with exactly one job.
         std::atomic<unsigned char> mvec_slot_valid[RING] = {};
+        std::atomic<bool> own_on{false}; std::atomic<unsigned long long> own_other{0}; mgpu::own::owner own; std::atomic<unsigned long long> own_mvec[RING] = {};   // PK21 (MVecOwn=1): the frame whose vectors, copied at its DLSS call, are in the slot
         // R382 (N01950's [R139b]; written only with NgxHook / FfxHook): the buffer of the last copy into the vector lane.
         std::atomic<unsigned long long> mvec_last_src{0};
         // ---- R331 (MVecSealValid=1): VALIDITY DECIDED WITH THE SEAL, NOT READ LIVE ----
@@ -21189,6 +21193,26 @@ unsigned long long game_effects_frames()
 
 // R278f-r: has the stream sealed a frame (lock-free mirror: armed and producing). The probe
 // must not re-pick a different buffer on its own after this - the ring is laid out.
+// PK21 (MVecOwn=1). on: a DLSS call's copy goes to its own frame. Not while the judge's window is open (R315b): there the DLSS call delivers as it always did.
+static bool own_active(const stream_state &s)
+{
+    return s.own_on.load(std::memory_order_relaxed) && !s.own.off.load(std::memory_order_relaxed) && s.mvec_live.load(std::memory_order_acquire) &&
+           (s.mvec2_off == 0 || g_r315_phase.load(std::memory_order_relaxed) != R315_WINDOW) && g_r311_src.load(std::memory_order_relaxed) == 0;
+}
+bool own_begin()   // the game calls DLSS: true if its vectors are to be copied now
+{
+    stream_state &s = str();
+    if (!own_active(s)) return false;
+    t_own_frame = s.own.called(s.produced_a.load(std::memory_order_acquire));
+    return t_own_frame != 0ull;
+}
+void own_end() { t_own_frame = 0ull; }
+int own_next()     // a frame is about to be handed over: 1 it had its DLSS call, 0 it had none, -1 nobody can say (as before PK21)
+{
+    stream_state &s = str();
+    if (!own_active(s) || s.own.newest.load(std::memory_order_acquire) == 0ull) return -1;
+    return s.own.has(s.produced_a.load(std::memory_order_acquire) + 1ull) ? 1 : 0;
+}
 bool stream_producing() { return str().produced_a.load(std::memory_order_acquire) != 0ull; }
 
 void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
@@ -21815,6 +21839,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                                         &mrows2, &mrowb2, &s.mvec_bytes2);
             s.mvec_off = ((slot_end + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;
             slot_end = s.mvec_off + s.mvec_bytes2;
+            s.own_on.store(ini_read_sr_int("MVecOwn", 0, 0, 1) == 1, std::memory_order_relaxed);   // PK21
+            if (s.own_on.load(std::memory_order_relaxed))
+                mgpu::diag::info("[MGPU][PK21] MVecOwn=1: the vectors are copied when the game calls DLSS, into the place of the frame that call is for. A frame handed over late no longer carries half drawn vectors, or none.");
             // R315b (MVecBarrierSource=2): a second region of the same size for the tail copy
             // during the judge window. System memory on the cross-adapter heap, like the rest
             // of the slot; nothing on the game's card. Key absent / 1: mvec2_off stays 0.
@@ -22380,7 +22407,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // does not value-initialise before C++20, and relying on the static
         // storage being zero is the kind of assumption this file pays for.
         for (unsigned q = 0; q < stream_state::RING; ++q)
-            s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed);
+            { s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed); s.own_mvec[q].store(0ull, std::memory_order_relaxed); }
+        s.own.reset();   // PK21
         for (unsigned q = 0; q < stream_state::RING; ++q)   // R376
             s.depth_eval_valid[q].store(0u, std::memory_order_relaxed);
         for (unsigned q = 0; q < stream_state::TAG_RING; ++q)   // R331 / R331b
@@ -22755,6 +22783,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     seal.mvec_valid  = 0u;
     if (s.mvec_mode == 3)
     {
+        if (s.own_mvec[slot].load(std::memory_order_acquire) == fi) s.mvec_slot_valid[slot].store(1u, std::memory_order_release);   // PK21: copied at this frame's own DLSS call
         if (s.mvec_bytes2 != 0 && s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u) seal.mvec_valid = 1u;
         else ++s.mvec_missing;
     }
@@ -22918,6 +22947,19 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     }
     s.produced = fi;
     s.produced_a.store(fi, std::memory_order_release);   // R88: the lock-free mirror
+    if (s.own_on.load(std::memory_order_relaxed) && s.own.newest.load(std::memory_order_relaxed) != 0ull)
+    {   // PK21
+        if (s.own.handed(fi))
+            mgpu::diag::warn(s.own.off.load() ? "[MGPU][PK21] MVecOwn: this game's DLSS calls do not go with its frames one for one. The vectors are copied when a frame is handed over, as before."
+                                              : "[MGPU][PK21] MVecOwn: the DLSS calls were ahead of the frames for too long, so a frame was never handed over. Counting starts again from here.");
+        else if (s.own.frames % 1200ull == 0ull)
+        {
+            char l[360];
+            snprintf(l, sizeof l, "[MGPU][PK21] MVecOwn=1: %llu frames, %llu DLSS calls | %llu of them came before the frame before was handed over, and went to their own frame | too far ahead %llu, started again %u time(s) | copies by other routes left out %llu",
+                     s.own.frames, s.own.calls, s.own.early, s.own.refused, s.own.drifts, s.own_other.load(std::memory_order_relaxed));
+            mgpu::diag::info(l);
+        }
+    }
 
     // ---- R78: ARM THE NEXT SLOT'S MVec FLAG AT ZERO ----
     //
@@ -22987,6 +23029,11 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     // measurement - if it does not go to zero on the next run, this fix did
     // not work and I would rather the log say so than assume it.
     if (!s.mvec_live.load(std::memory_order_acquire)) return;
+    if (t_own_frame == 0ull && own_active(s) && s.own.newest.load(std::memory_order_relaxed) != 0ull)
+    {   // PK21: the other routes (the barrier hook, the tail) only know the frame that is handed over next, and what they copy may be the one after it
+        s.own_other.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
 
     std::unique_lock<std::mutex> lk(s.mvec_cs, std::try_to_lock);
     if (!lk.owns_lock())
@@ -23043,11 +23090,12 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     // R88: from the atomic mirror. produced is written under cs, which this
     // function no longer holds; a 64-bit read without one is a torn value
     // waiting to happen, and a torn slot index is a copy into the wrong slot.
-    const unsigned slot =
+    const unsigned long long own_f = t_own_frame;   // PK21: the frame this DLSS call is for; 0: not such a copy
+    const unsigned slot = own_f != 0ull ? (unsigned)((own_f - 1ull) % stream_state::RING) :
         (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
     const UINT64 slot_off = (UINT64)slot * s.slot_bytes;
     // R300 (T1.19), each only with its key.
-    const unsigned long long t119_mfi = s.produced_a.load(std::memory_order_acquire) + 1ull;   // the seal this vector travels with
+    const unsigned long long t119_mfi = own_f != 0ull ? own_f : s.produced_a.load(std::memory_order_acquire) + 1ull;   // the seal this vector travels with
     // R315b (MVecBarrierSource=2): the tail copy. In the WINDOW it is the compare copy - region 2,
     // no counters, no valid flag; the slot is marked as holding both. In the TAIL phase it is the
     // delivery (region 1, counted as the game's own route). In TRANSITION it is not called.
@@ -23109,6 +23157,13 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     if (r315_compare)
     {   // R315b: the compare copy - the seal and the counters never see it
         s.r315_both[slot].store(1u, std::memory_order_release);
+        return;
+    }
+    if (own_f != 0ull)
+    {   // PK21: the seal of that frame looks for its own number here
+        ++s.mvec_copies; ++s.mvec_copies_own;
+        s.own_mvec[slot].store(own_f, std::memory_order_release);
+        if (mgpu::altngx::wanted() || mgpu::altffx::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);
         return;
     }
     if (r315_tail) ++s.r315_tail_delivered;   // R315b: the tail delivering (TAIL phase)
