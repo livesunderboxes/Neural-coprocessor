@@ -98,6 +98,11 @@ struct scale_trial
 {
     static const unsigned TURN = 240u, SETTLE = 40u, ENOUGH = 900u;
     double lag[2] = {}, size[2] = {}; unsigned n[2] = {}, frame = 0u, arm = 0u; bool over = false, pick = false;
+    // why there is nothing to try in this run, or null
+    static const char *not_here(bool check, unsigned w, unsigned h, unsigned vw, unsigned vh)
+    {
+        return !check ? "it is judged by AheadCheck=1, which is off" : (vw == 0u || vh == 0u) ? "there are no vectors" : (w <= vw + vw / 20u || h <= vh + vh / 20u) ? "the vectors are as large as the picture, so both scales are the same" : nullptr;
+    }
     unsigned next() { if (!over && ++frame >= TURN) { frame = 0u; arm ^= 1u; } return over ? (pick ? 1u : 0u) : arm; }   // for the evaluate about to be recorded
     bool settled() const { return frame >= SETTLE; }
     double of(unsigned a) const { return size[a] > 0.0 ? lag[a] / size[a] : 0.0; }

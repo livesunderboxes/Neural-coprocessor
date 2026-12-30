@@ -21933,19 +21933,25 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.ahead_t = mgpu::ahead::tally{};   // PK13
         s.unpacked_f = 0ull; s.ahead_stale = 0u;   // PK14
         s.pk_depth_f[0] = s.pk_depth_f[1] = s.pk_mvec_f[0] = s.pk_mvec_f[1] = s.pk_prev_f = s.pk_prev_evals = 0ull;   // PK15
-        s.nr_mv = mgpu::ahead::scale_trial{}; s.nr_mv_x = s.nr_mv_y = 1.0f;
-        s.nr_mv_on = s.ahead_check && ini_read_sr_int("NrMvTrial", 0, 0, 1) == 1 && s.mvec_w != 0u && s.mvec_h != 0u && s.width > s.mvec_w + s.mvec_w / 20u;
-        if (s.nr_mv_on)
-        {
-            s.nr_mv_x = (float)s.width / (float)s.mvec_w; s.nr_mv_y = (float)s.height / (float)s.mvec_h;
-            char tl[300];
-            snprintf(tl, sizeof tl, "[MGPU][PK15] NrMvTrial=1: vectors %ux%u, picture %ux%u. The model is given the game's own vector scale and %.3f times that in turn until it is clear with which its memory lags less.", s.mvec_w, s.mvec_h, s.width, s.height, s.nr_mv_x);
-            mgpu::diag::info(tl);
-        }
         s.ahead_check = s.ahead_on && ini_read_sr_int("AheadCheck", 0, 0, 1) == 1; s.ahead_trust = s.ahead_check && ini_read_sr_int("AheadTrust", 0, 0, 1) == 1;
         mgpu::ahead::check(s.ahead_check, s.ahead_trust);
         if (s.ahead_check) mgpu::diag::info(s.ahead_trust ? "[MGPU][PK13] AheadCheck=1, AheadTrust=1: every picture shown ahead is compared with what the model then made of it, and where the moved change keeps missing less of it is used."
                                                           : "[MGPU][PK13] AheadCheck=1: every picture shown ahead is compared with what the model then made of it.");
+        // PK15. After AheadCheck, which it is judged by: asked before it was read, the trial was off in every run and said nothing.
+        s.nr_mv = mgpu::ahead::scale_trial{}; s.nr_mv_x = s.nr_mv_y = 1.0f; s.nr_mv_on = false;
+        if (ini_read_sr_int("NrMvTrial", 0, 0, 1) == 1)
+        {
+            char tl[320];
+            const char *no = mgpu::ahead::scale_trial::not_here(s.ahead_check, s.width, s.height, s.mvec_w, s.mvec_h);
+            s.nr_mv_on = no == nullptr;
+            if (s.nr_mv_on)
+            {
+                s.nr_mv_x = (float)s.width / (float)s.mvec_w; s.nr_mv_y = (float)s.height / (float)s.mvec_h;
+                snprintf(tl, sizeof tl, "[MGPU][PK15] NrMvTrial=1: vectors %ux%u, picture %ux%u. The model is given the game's own vector scale and %.3f times that in turn until it is clear with which its memory lags less.", s.mvec_w, s.mvec_h, s.width, s.height, s.nr_mv_x);
+            }
+            else snprintf(tl, sizeof tl, "[MGPU][PK15] NrMvTrial=1 is OFF for this run: %s (vectors %ux%u, picture %ux%u).", no, s.mvec_w, s.mvec_h, s.width, s.height);
+            mgpu::diag::info(tl);
+        }
         if (s.ahead_on) mgpu::diag::info("[MGPU][PK10] ShowAhead=1: each frame is shown with the model's last change moved onto it, before its own evaluate runs.");
         s.send_first = ini_read_sr_int("SubmitEarly", 0, 0, 1) == 1;   // PK8
         if (s.send_first) mgpu::diag::info("[MGPU][PK8] SubmitEarly=1: the evaluate goes to the neural card as soon as it is recorded; frame generation is recorded while it runs.");
@@ -24988,6 +24994,11 @@ static void pk13_read(stream_state &s)
                           "less than half right in %.1f%% of the places it changes | the change itself %.1f of 255 on average | AheadTrust %s", t.n, 100.0 * t.shown / n, 100.0 * t.plain / n, 100.0 * t.low, 100.0 * t.poor / n,
              255.0 * t.change / n, stop ? "did not help here: off from now on" : s.ahead_trust ? "on" : "off");
     mgpu::diag::info(l);
+    if (s.nr_mv_on && !s.nr_mv.over)
+    {
+        snprintf(l, sizeof l, "[MGPU][PK15] NrMvTrial so far: %u and %u of %u frames in motion, lag %.4f and %.4f.", s.nr_mv.n[0], s.nr_mv.n[1], mgpu::ahead::scale_trial::ENOUGH, s.nr_mv.of(0u), s.nr_mv.of(1u));
+        mgpu::diag::info(l);
+    }
     if (stop) { s.ahead_trust = false; mgpu::ahead::check(true, false); }
     s.ahead_t.clear();
 }
