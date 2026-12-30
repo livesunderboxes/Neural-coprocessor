@@ -90,11 +90,11 @@ void own_says()   // g_m held: a line for every change, when it happens
         if (f.changes - g_own_told > 12u) continue;
         const mgpu::tiny::change &c = f.log[g_own_told % 12u]; char l[420];
         if (c.what == mgpu::tiny::PASSED || c.what == mgpu::tiny::FAILED)
-            snprintf(l, sizeof l, "[MGPU][PK16] TinyAI, minute %.1f: the forecast is off by %.2f ms, the rule by %.2f - %s", c.minute, c.d.idle, c.d.waits, c.what == mgpu::tiny::PASSED ? "it may be tried now" : "it is not used until it is the better one again");
+            snprintf(l, sizeof l, "[MGPU][PK16] TinyAI, minute %.1f: the forecast is off by %.2f ms, the rule by %.2f - %s", c.minute, c.d.idle, c.d.delay, c.what == mgpu::tiny::PASSED ? "it may be tried now" : "it is not used until it is the better one again");
         else
-            snprintf(l, sizeof l, "[MGPU][PK16] TinyAI, minute %.1f: %s %s against %s, %s is the limit: %s | per picture: waits %+.2f ms, neural card idle %+.2f, steps against pictures %+.2f, pictures uneven %+.2f", c.minute,
+            snprintf(l, sizeof l, "[MGPU][PK16] TinyAI, minute %.1f: %s %s against %s, %s is the limit: %s | per picture: input to picture %+.2f ms, neural card idle %+.2f, steps against pictures %+.2f, pictures uneven %+.2f", c.minute,
                      c.what == mgpu::tiny::UNDONE ? "compared, timing" : "tried timing", own_name(c.b), own_name(c.a), c.kase == mgpu::tiny::NEURAL_LIMIT ? "the neural card" : "the game", c.what == mgpu::tiny::KEPT ? "KEPT" : c.what == mgpu::tiny::DROPPED ? "dropped" : "WORSE, back to the rule",
-                     c.d.waits, c.d.idle, c.d.off, c.d.uneven);
+                     c.d.delay, c.d.idle, c.d.off, c.d.uneven);
         mgpu::diag::info(l);
     }
 }
@@ -190,9 +190,12 @@ void report(double t)   // g_m held
     if (!g_own.on) return;
     const mgpu::tiny::facts &f = g_own.f; const unsigned long long seen = f.seen - g_own_seen, asked = f.asked - g_own_asked; g_own_seen = f.seen; g_own_asked = f.asked;   // PK16
     snprintf(l, sizeof l, "[MGPU][PK16] TinyAI: learned from %llu frames, %llu before that in %u runs | the forecast is off by %.2f ms, the rule by %.2f | it went into %.0f%% of this window's steps | timing %s, %s is the limit | "
-             "tests %u, kept %u | against the rule alone, %u pairs: waits %+.2f ms, idle %+.2f, steps %+.2f, uneven %+.2f",
+             "tests %u, kept %u | against the rule alone, %u comparisons: input to picture %+.2f ms, from picture to picture %+.2f, idle %+.2f, steps %+.2f, uneven %+.2f",
              (unsigned long long)f.seen, (unsigned long long)f.before, f.runs, f.off_own, f.off_rule, seen != 0ull ? 100.0 * (double)(asked < seen ? asked : seen) / (double)seen : 0.0, own_name(f.best[f.kase]),
-             f.kase == mgpu::tiny::NEURAL_LIMIT ? "the neural card" : "the game", f.tests, f.kept, f.pairs, f.brings.waits, f.brings.idle, f.brings.off, f.brings.uneven);
+             f.kase == mgpu::tiny::NEURAL_LIMIT ? "the neural card" : "the game", f.tests, f.kept, f.pairs, f.brings.delay, f.brings.every, f.brings.idle, f.brings.off, f.brings.uneven);
+    mgpu::diag::info(l);
+    snprintf(l, sizeof l, "[MGPU][PK19] TinyAI: a frame should be across the link %.1f ms before the neural card is free (the rule says %.1f), %.0f%% came too late for their copy | the queue on the game's card: a step can begin %.0f ms before the frame before it is there without its own being late%s",
+             f.margin, f.margin_rule, 100.0 * f.too_late, -f.bend, f.bend == 0.0f ? " (not known yet)" : "");
     mgpu::diag::info(l);
 }
 }
@@ -218,9 +221,9 @@ void arm()
         if (want)
         {
             char l[300];
-            snprintf(l, sizeof l, "[MGPU][PK16] TinyAI=1: it learns from every frame beside the rule and tries its own timing in short turns%s", g_own.f.before == 0ull ? (there && !known ? ". What was kept of earlier runs is of another build, so it starts anew." : ". Nothing is known of this game yet.") : ".");
+            snprintf(l, sizeof l, "[MGPU][PK16] TinyAI=1: it learns from every frame beside the rule, times the steps by what it finds and compares that with the rule in short turns%s", g_own.f.before == 0ull ? (there && !known ? ". What was kept of earlier runs is of another build, so it starts anew." : ". Nothing is known of this game yet.") : ".");
             mgpu::diag::info(l);
-            if (g_own.f.before != 0ull) { snprintf(l, sizeof l, "[MGPU][PK16] TinyAI remembers %llu frames of %u runs; it begins with timing %s (the neural card is the limit) and %s (the game is).", (unsigned long long)g_own.f.before, g_own.f.runs, own_name(g_own.tune.best[0]), own_name(g_own.tune.best[1])); mgpu::diag::info(l); }
+            if (g_own.f.before != 0ull) { snprintf(l, sizeof l, "[MGPU][PK16] TinyAI remembers %llu frames of %u runs; it begins with timing %s (the neural card is the limit) and %s (the game is), and a margin of %.1f ms.", (unsigned long long)g_own.f.before, g_own.f.runs, own_name(g_own.tune.of[0].best), own_name(g_own.tune.of[1].best), g_own.margin); mgpu::diag::info(l); }
         }
     }
     g_stop.store(false);
@@ -260,10 +263,10 @@ void tick(unsigned long long id)
     std::unique_lock<std::mutex> lk(g_m);
     if (g_t.again(id)) return;                                  // announced twice
     const bool mine = g_t.ready(t0);
-    double apart = 0.0;                                         // PK16: how much later the rule alone would have let it
+    double apart = 0.0; bool bound = false;                     // PK16: how much later the rule alone would have let it; it is the learned margin that holds it
     if (mine)
     {
-        if (g_own.on) apart = g_t.due(g_c, t0, true) - g_t.due(g_c, t0);
+        if (g_own.on) apart = g_t.due(g_c, t0, true) - g_t.due(g_c, t0, false, &bound);
         double stop = t0 + 2.0 * (g_c.work + g_c.turn);         // whatever the estimates say
         if (stop > t0 + 80.0) stop = t0 + 80.0;
         for (;;)                                                // looked at again as frames arrive
@@ -278,7 +281,7 @@ void tick(unsigned long long id)
         }
     }
     t = now_ms();
-    g_t.released(id, t, &g_c, t - t0, apart);
+    g_t.released(id, t, &g_c, t - t0, apart, bound);
     {   // PK12: how even the steps are, whatever holds them
         const double d = g_sp_last > 0.0 ? t - g_sp_last : 0.0;
         g_sp_last = t;

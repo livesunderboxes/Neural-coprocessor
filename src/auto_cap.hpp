@@ -140,7 +140,7 @@ struct tick_gate
     bool even = false; double pace = 0.0;                  // pace: from one step to the next, followed slowly
 
     // PK16 - TinyAI=1 (tiny_ai.hpp). `lead` follows the last frames slowly and knows nothing else: for the frames under way the forecast takes its
-    // place while it is closer. And how tight the hold is - slack, DRAW, GRACE - is what was found best while playing. The limits stay.
+    // place while it is closer. The margin before the neural card is free is learned as well, and DRAW and GRACE are what was found best while playing. The limits stay.
     mgpu::tiny::ai *own = nullptr;
 
     void reset() { const bool e = even; mgpu::tiny::ai *const o = own; *this = tick_gate{}; even = e; own = o; }
@@ -151,12 +151,12 @@ struct tick_gate
     void look(const controller &c, double t, float *x) const { own->look(t, lead, pace, c.work, c.last_work, c.busy ? t - c.began_at : c.ended_at - t, x); }
 
     // the game may start step `id` from t on, after a hold. d: how much later the rule alone would have let it
-    void released(unsigned long long id, double t, const controller *c = nullptr, double hold = 0.0, double d = 0.0)
+    void released(unsigned long long id, double t, const controller *c = nullptr, double hold = 0.0, double d = 0.0, bool bound = false)
     {
         if (own != nullptr && own->on && c != nullptr)
         {
             float x[mgpu::tiny::INPUTS]; look(*c, t, x);
-            own->began(seq + 1ull, t, hold, lead_n >= WARM && c->work_n >= controller::WARM ? lead : 0.0, x, d);
+            own->began(seq + 1ull, t, hold, lead_n >= WARM && c->work_n >= controller::WARM ? lead : 0.0, x, d, bound);
         }
         const double gap = seq != 0ull ? t - steps[newest % N].t : 0.0;
         if (gap <= 0.0 || gap > 100.0) pace = 0.0;                 // a stall: the rhythm begins again
@@ -196,11 +196,13 @@ struct tick_gate
     // It decides, and Present no longer holds: the steps are known, and the last one is not older than a stall.
     bool ready(double t) const { return row >= WARM && lead_n >= WARM && seq != 0ull && t - steps[newest % N].t < 500.0; }
 
-    double slack(double of = 1.25) const { const double s = of * miss, least = 0.8 * of; return s < least ? least : s > 5.0 ? 5.0 : s; }
+    double slack() const { const double s = 1.25 * miss; return s < 1.0 ? 1.0 : s > 5.0 ? 5.0 : s; }
 
     // It is t now: when may the game start its next step? A time <= t means now.
-    double due(const controller &c, double t, bool rule_only = false) const
+    // bound: set when it is TinyAI's margin that says so
+    double due(const controller &c, double t, bool rule_only = false, bool *bound = nullptr) const
     {
+        if (bound != nullptr) *bound = false;
         const bool mine = !rule_only && own != nullptr && own->asked();
         const mgpu::tiny::style &how = mgpu::tiny::LADDER[!rule_only && own != nullptr && own->on ? own->tune.now % mgpu::tiny::FORE : 0u];   // PK16; 0: the numbers of this file
         auto needs = [&](unsigned long long s) { const mgpu::tiny::ai::way *const w = mine ? own->find(s) : nullptr; return w != nullptr && w->ok ? w->own : lead; };
@@ -214,18 +216,39 @@ struct tick_gate
             else for (unsigned i = 0u; i < N; ++i) if (steps[i].seq == shown_seq + (j - F)) { a = steps[i].t + needs(steps[i].seq); break; }
             return a < t ? t : a;
         };
+        auto began_of = [&](unsigned long long j) -> double                              // when its step began; 0: not known
+        {
+            if (j <= F) return of[j % N].f == j ? of[j % N].t : 0.0;
+            for (unsigned i = 0u; i < N; ++i) if (steps[i].seq == shown_seq + (j - F)) return steps[i].t;
+            return 0.0;
+        };
         // Rule 1, the neural card is the limit: land just before it is free.
         double free = c.busy ? c.began_at + c.work : c.ended_at;
         if (free < t && c.busy) free = t;
         unsigned long long j = c.cur + 1ull;
         if (k >= 3ull && j < k - 2ull) j = k - 2ull;                                     // the older ones will be passed over
         for (; j < k; ++j) { const double a = when(j); free = (free + c.turn > a ? free + c.turn : a) + c.work; }
-        double at = free + c.turn - c.copy - 1.5 - slack(how.slack) - lead;
+        const double usual = c.copy + 1.5 + slack(); if (own != nullptr) own->f.margin_rule = (float)usual;
+        double at = free + c.turn - (how.slack > 0.0 ? usual : own->margin) - lead;        // PK16: the learned margin in its place
+        const double held = at;
         // Rule 2, the game's card is the limit: never more than two frames under way. Reflex does better where it can;
         // GRACE leaves it room, so that the card is not left without work.
         if (k >= 3ull) { const double b = when(k - 2ull) - how.grace; if (b > at) at = b; }
+        // Rule 3, PK19 - the queue nobody sees: a step that begins too long before the frame before it is across the link gains nothing, its frame waits for
+        // the game's card. When that frame comes is guessed twice where the one before it is there already, and the mean is closer than either.
+        if (how.early > 0.0 && own->queue.known() && k >= 3ull)
+        {
+            double last = when(k - 1ull);
+            if (!controller::has(c.arr, k - 1ull) && controller::has(c.arr, k - 2ull))
+            {
+                const double there = c.arr[(k - 2ull) % controller::N].t, since = began_of(k - 1ull);
+                if (since > 0.0) { double b = there + own->queue.next(since - there); if (b < t) b = t; last = mine ? 0.5 * (last + b) : b; }
+            }
+            const double b = last + own->queue.at() - how.early; if (b > at) at = b;
+        }
         if (even && pace > 0.0) { const double beat = steps[newest % N].t + pace; if (at < beat) at += how.draw * (beat - at); }   // PK12
         const double top = t + 2.0 * (c.work + c.turn);
+        if (bound != nullptr) *bound = how.slack <= 0.0 && held > t;
         return at < t ? t : at > top ? top : at;
     }
 };

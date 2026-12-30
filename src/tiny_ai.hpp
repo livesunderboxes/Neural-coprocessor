@@ -15,12 +15,23 @@
 //   used     for the frames under way, not for the one about to start. Tried 2026-12-30 in the simulator: a start that follows every guess
 //            saves a tenth of a millisecond and makes the game's steps take turns, which is seen as jitter
 //
-// THE TIMING. How tight the hold is: LADDER, from the fixed numbers of the rule (0) to the tightest. Which one is best depends on the game,
-// the scene and the cards, and the simulator is too kind to say. So it is tried. One change at a time - a step tighter, a step looser, the
-// forecast used or not - takes turns with what is in use, in blocks of 30 pictures, there and back, and is kept only when the difference
-// is clear. What counts is `cost` below. Learned apart for two cases: the neural card is the limit, or the game is. Afterwards one block in
-// twelve still runs with the rule alone, so what all this brings is measured for as long as the game runs - and when it is worse, the rule
-// alone is what stays.
+// THE MARGIN. How long before the neural card is free a frame should be across the link. Early enough and its copy costs nothing, because the
+// card is still busy with the frame before; earlier than that and it only stands in line. The rule adds up what it knows (copy, 1.5 ms, the usual
+// miss). This asks what became of it: every frame that came too late makes the margin longer, every one that did not makes it shorter, by a third
+// as much, so that one in LATE comes late. There is nothing to try and nothing to compare, and it is there within seconds of a new scene.
+//
+// THE QUEUE on the game's own card. Nobody sees it: the card begins with a frame while the game still records it, and the rule counts the wait as
+// part of what a frame needs, so it starts the next one early too and the queue stays. It shows in one place. Whether a step begins 34, 30 or 26 ms before the
+// frame before it is across the link makes no difference to when its own frame is - until a certain point, and from there on every ms costs one. Measured
+// 2026-12-30 (5120x2160, 23000 frames): the bend is at 17 to 20 ms, and four in five steps began before it, seven in ten by more than 3 ms. `bend` finds
+// that point while the game runs, and a step does not begin much before it (rule 3 in auto_cap.hpp).
+//
+// THE TIMING. How much room both of these are left: LADDER. Which one is best depends on the game, the scene and the cards, and the simulator is too
+// kind to say. So it is tried. One change at a time - closer, more room, the forecast used or not - takes turns with what is in use, in blocks of
+// 30 pictures, there and back, and is kept only when the difference is clear. What counts is `cost` below. Learned apart for two cases, the neural card
+// is the limit or the game is, and what is known of the one waits while the other is on (until 2026-12-30 it was thrown away: 181 pairs in eleven
+// minutes of play). All the while a block now and then runs with the rule alone, one in four until it is clear what all this brings and one in
+// twelve after - and when it is worse, the rule alone is what stays.
 //
 // It also keeps what a person needs to see what it does (facts, below). Those are measured, not told.
 //
@@ -84,15 +95,18 @@ struct net
 
 // What it has done, for a person. A copy of this lies in the page of live_layout.hpp.
 enum : std::uint32_t { WATCHING = 0u, BETTER_ONE = 1u, RESTING = 2u };  // the forecast: learning beside the rule; closer than the rule, so it may be used; it was worse and waits
-struct style { double slack, draw, grace; };                             // auto_cap.hpp: SLACK of the usual miss, DRAW, GRACE
+struct style { double slack, draw, grace, early, spare; };                             // auto_cap.hpp: SLACK of the usual miss (0: the learned margin instead), DRAW, GRACE; ms a step may begin before the bend (0: that is not looked at);
+                                                                         // and ms a frame should be there before its copy has to begin
 constexpr unsigned STEPS = 4u, FORE = 4u, STYLES = 8u, CASES = 2u;        // style: a step of the ladder, + FORE when the forecast is used
-constexpr style LADDER[STEPS] = { { 1.25, .5, 8 }, { .9, .7, 6 }, { .6, .85, 4 }, { .35, .94, 4 } };
+constexpr style LADDER[STEPS] = { { 1.25, .5, 8, 0, 0 }, { 0, .7, 6, 12, 4 }, { 0, .7, 6, 8, 2 }, { 0, .7, 6, 5, 0 } };      // 0: the rule alone
+constexpr unsigned START = 6u;                                           // what a game begins with
 enum : unsigned { NEURAL_LIMIT = 0u, GAME_LIMIT = 1u };
-// What a style is judged by, ms per picture. Not the whole delay and not the frame rate: both follow the scene, by 3 to 5 ms from one second to the
-// next (measured 2026-12-29), and half a millisecond would take twenty minutes to see. These are the parts the hold decides.
-struct sums { float waits, idle, off, uneven; };     // how long a frame stood in a queue, on the game's card and before the neural card; how long the neural card
-                                                     // had nothing to do; how far the world's step is from the picture's; one picture's time from the next one's
-inline float cost(const sums &s) { return s.waits + 2.0f * s.idle + 1.5f * s.off + 1.5f * s.uneven; }   // at 40 fps one frame a second is worth 1.3 ms of delay
+// What a style is judged by, ms per picture: the whole delay, from the start of a step to its picture being ready, and what is given for it. Until 2026-12-30 it was
+// the time a frame is seen to stand in a queue. That is quieter (3.8 ms from one pair to the next against 5.3), but the queue on the game's own card is not seen
+// by anybody: the card begins with a frame while the game still records it. Now that most of what can be won is there, only the whole delay is honest.
+struct sums { float delay, idle, off, uneven, every; };     // from the step to the picture; how long the neural card had nothing to do; how far the world's step is from
+                                                            // the picture's; one picture's time from the next one's; and from picture to picture (told, not judged: idle says it more quietly)
+inline float cost(const sums &s) { return s.delay + 2.0f * s.idle + 1.5f * s.off + 1.5f * s.uneven; }   // at 40 fps one frame a second is worth 1.3 ms of delay
 enum : std::uint32_t { PASSED = 0u, FAILED = 1u, KEPT = 2u, DROPPED = 3u, UNDONE = 4u };
 struct pacing                                    // FGPace=4 (steady_age.hpp): when pictures are shown
 {
@@ -100,13 +114,13 @@ struct pacing                                    // FGPace=4 (steady_age.hpp): w
     float off, delay, off_before, delay_before;       // ms: how far pictures are from their place and how long after being ready they are shown; the same with FGPhase=75
     std::uint32_t rest;
 };
-struct change { std::uint32_t what, a, b, kase; float minute; sums d; };   // PASSED, FAILED: the forecast against the rule; d.waits, d.idle = how far off the rule and it were. KEPT, DROPPED, UNDONE: style b was tried against a; d = b less a
+struct change { std::uint32_t what, a, b, kase; float minute; sums d; };   // PASSED, FAILED: the forecast against the rule; d.delay, d.idle = how far off the rule and it were. KEPT, DROPPED, UNDONE: style b was tried against a; d = b less a
 struct facts
 {
     std::uint32_t state, changes;               // changes: how many there were in all; the last twelve are kept, number n at log[n % 12]
     std::uint32_t kase, using_now, trying, best[CASES];  // what is the limit now; the style of the next step; 1 + the style on trial (0: none); the style that stays
-    std::uint32_t tests, kept, pairs, control;  // tests ended, and how many of them changed something; pairs of blocks behind `brings`; 1: a block with the rule alone runs, to compare
-    sums brings;                                // the style in use less the rule alone, measured in this run
+    std::uint32_t tests, kept, pairs, control;  // tests ended, and how many of them changed something; comparisons behind `brings`; 1: a block with the rule alone runs, to compare
+    sums brings;                                // what was in use less the rule alone, over the whole run and both cases
     std::uint64_t seen, before, asked;          // frames it learned from in this run, in earlier ones, and steps that went by its guess
     std::uint32_t runs;                         // earlier runs of this game it remembers
     float off_rule, off_own;                    // how far off the two usually are, ms (about the last 400 frames)
@@ -117,65 +131,106 @@ struct facts
     std::uint32_t last_kind; float last_pull;   // what moved that guess most, and by how much, ms
     change log[12];
     pacing show;
+    float margin, margin_rule, too_late, bend;        // ms: how long before the neural card is free a frame should be there, as learned and as the rule adds it up; the share of the last 400 or so that came too late; how long before the frame before it is there a step can begin (below 0) without being late (0: not known yet)
 };
 
-struct memory { std::uint32_t magic, numbers; std::uint64_t seen; std::uint32_t runs, sum, best[CASES]; float w[NUMBERS]; };   // what is kept from one run to the next
-constexpr std::uint32_t MAGIC = 0x31414954u;    // "TIA1": other inputs or styles, another number
+struct memory { std::uint32_t magic, numbers; std::uint64_t seen; std::uint32_t runs, sum, best[CASES]; float w[NUMBERS]; };   // what is kept from one run to the next. best: the style, and
+                                                // above bit 8 the margin in tenths of a ms (0: written before 2026-12-30, when the steps of the ladder meant something else)
+constexpr std::uint32_t MAGIC = 0x31414954u;    // "TIA1": other inputs, another number
+
+// THE QUEUE on the game's card, see above. y: from one frame being across the link to the next; x: when that next one's step began, seen from the first
+// moment (below 0: before it). While the card has a queue, y does not depend on x; past a certain x it grows with it, 1 for 1. Where that is, `at`,
+// is the best of a row of guesses: each says y = its own usual + what x is past it, and the one that was least off lately wins.
+struct bend
+{
+    static const unsigned N = 27u, FEW = 200u, LONG = 500u; static constexpr double FROM = -36.0, STEP = 1.0, ODD = 6.0, ALIKE = 0.06;     // ms; frames before it is asked, and that it remembers
+    double usual[N] = {}, off[N] = {}; unsigned n = 0u, best = 0u;
+    void learn(double x, double y)
+    {
+        if (y <= 0.0 || y > 60.0 || x > 0.0 || x < -80.0) return;                          // a hitch
+        ++n; const double a = 1.0 / (n < LONG ? n : LONG);
+        for (unsigned i = 0u; i < N; ++i)
+        {
+            const double past = x - (FROM + STEP * i), v = y - (past > 0.0 ? past : 0.0);
+            if (n <= 10u) { usual[i] += (v - usual[i]) / n; continue; }
+            double e = v - usual[i]; e = e > ODD ? ODD : e < -ODD ? -ODD : e;
+            usual[i] += 2.0 * a * e; off[i] += a * (e * e - off[i]);
+        }
+        best = 0u; for (unsigned i = 1u; i < N; ++i) if (off[i] < off[best]) best = i;
+        for (unsigned i = 0u; i < best; ++i) if (off[i] <= off[best] * (1.0 + ALIKE)) { best = i; break; }      // of those about as good, the earliest: where nothing was seen past it, nothing is known
+    }
+    bool known() const { return n >= FEW; }
+    double at() const { return FROM + STEP * best; }
+    double next(double x) const { const double past = x - at(); return usual[best] + (past > 0.0 ? past : 0.0); }       // from one frame's arrival to the next one's, whose step began at x
+};
 
 // THE TIMING, see above. One number comes out: the style for the next step.
 struct tuner
 {
     static const unsigned BLOCK = 30u, SETTLE = 7u;        // pictures in a block; the first of them still belong to the one before
-    static const unsigned FEW = 12u, MANY = 90u;           // pairs before there can be an answer, and after which there has to be one
-    static const unsigned CONTROL = 12u;                   // one block in so many runs with the rule alone
-    static constexpr double CLEAR = 2.6, WORTH = 0.3;      // how many standard errors; and how much it has to be worth (cost)
-    enum : unsigned { TIGHTER = 0u, FORECAST = 1u, LOOSER = 2u, MOVES = 3u };
+    static const unsigned FEW = 16u, MANY = 120u;          // pairs before there can be an answer, and after which there has to be one
+    static const unsigned OFTEN = 3u, RARELY = 11u;        // blocks between two with the rule alone: until it is clear what this brings, and after
+    static constexpr double CLEAR = 2.8, WORTH = 0.3;      // how many standard errors; and how much it has to be worth (cost)
+    static constexpr double ODD_AGE = 130.0, ODD_IDLE = 12.0, ODD_STEP = 10.0;     // ms: one picture does not count for more, or a single hitch decides a pair
+    enum : unsigned { CLOSER = 0u, FORECAST = 1u, LOOSER = 2u, MOVES = 3u };
 
-    unsigned best[CASES] = {}, kase = NEURAL_LIMIT, now = 0u, trial = 0u, other = 0u;      // trial: 1 + style; other: what it is held against
-    unsigned move[CASES] = {}, vain[CASES] = {}, quiet[CASES] = {};      // what to try next; how many tries in a row brought nothing; blocks since the last one
+    struct tally                                           // differences so far: how many, their mean and spread as `cost`, and what they are made of
+    {
+        double n = 0.0, mean = 0.0, var = 0.0, part[5] = {};
+        void add(const sums &a, const sums &b)
+        {
+            const double x = (double)cost(a) - (double)cost(b), d = x - mean; n += 1.0; mean += d / n; var += d * (x - mean);
+            part[0] += a.delay - b.delay; part[1] += a.idle - b.idle; part[2] += a.off - b.off; part[3] += a.uneven - b.uneven; part[4] += a.every - b.every;
+        }
+        double sure() const { return n < 2.0 ? 0.0 : mean / std::sqrt(var / (n - 1.0) / n + 1e-6); }
+        sums each() const { const double k = n > 0.0 ? 1.0 / n : 0.0; return { (float)(part[0] * k), (float)(part[1] * k), (float)(part[2] * k), (float)(part[3] * k), (float)(part[4] * k) }; }
+    };
+    struct scene                                           // what is known of one case. It waits while the other one is on
+    {
+        unsigned best = START, trial = 0u, other = 0u, turn = 0u;     // trial: 1 + style; other: what it is held against; turn: where in there-back-back-there
+        unsigned move = CLOSER, vain = 0u, quiet = 0u, since = 0u;  // what to try next; how many tries in a row brought nothing; blocks since the last one, and since the rule ran alone
+        bool have = false; sums first{}; tally test, alone;           // alone: `best` less the rule
+    };
+    scene of[CASES]; tally whole;
+    unsigned kase = NEURAL_LIMIT, now = START;
     bool able = false;                                     // the forecast is the better one just now
     // the block that runs
-    unsigned n = 0u, m = 0u; double last_t = 0.0, last_start = 0.0, last_d = 0.0, s_wait = 0.0, s_every = 0.0, s_off = 0.0, s_un = 0.0, s_idle = 0.0; bool spoilt = false;
-    unsigned turn = 0u;                                    // where in there-back-back-there
-    sums first{}; bool have = false;
-    double dn = 0.0, dm = 0.0, dv = 0.0, sd[4] = {};       // the differences so far
-    unsigned blocks = 0u; bool control = false, have_usual = false; sums usual{}; double gn = 0.0, gm = 0.0, gv = 0.0, gs[4] = {};
+    unsigned n = 0u, m = 0u; double last_t = 0.0, last_start = 0.0, last_d = 0.0, s_age = 0.0, s_off = 0.0, s_un = 0.0, s_idle = 0.0, s_every = 0.0; bool spoilt = false;
+    bool control = false, have_usual = false, waiting = false; sums usual{}, rule{};       // the rule alone is held against the blocks on both sides of it. waiting: for the second one
     double idle_usual = 0.0;
 
-    void drop_test() { trial = 0u; turn = 0u; have = false; dn = dm = dv = 0.0; for (double &v : sd) v = 0.0; }
-    void drop_control() { control = have_usual = false; gn = gm = gv = 0.0; for (double &v : gs) v = 0.0; }
-    void reset() { const tuner o = *this; *this = tuner{}; for (unsigned i = 0u; i < CASES; ++i) best[i] = o.best[i]; choose(); }
-
-    static void add(double x, double &c, double &mean, double &var) { c += 1.0; const double d = x - mean; mean += d / c; var += d * (x - mean); }
-    static double sure(double c, double mean, double var) { return c < 2.0 ? 0.0 : mean / std::sqrt(var / (c - 1.0) / c + 1e-6); }
+    void reset() { const tuner o = *this; *this = tuner{}; for (unsigned i = 0u; i < CASES; ++i) of[i].best = o.of[i].best; choose(); }
 
     unsigned plain(unsigned s) const { return able ? s : s % FORE; }
-    void choose() { now = plain(control ? 0u : trial != 0u ? ((turn == 1u || turn == 2u) ? trial - 1u : other) : best[kase]); }
+    void choose() { const scene &k = of[kase]; now = plain(control ? 0u : k.trial != 0u ? ((k.turn == 1u || k.turn == 2u) ? k.trial - 1u : k.other) : k.best); }
+    void broken() { scene &k = of[kase]; k.have = false; k.turn &= 2u; have_usual = control = waiting = false; choose(); }       // the pair begins again
+    static void drop(scene &k) { k.trial = k.turn = 0u; k.have = false; k.test = tally{}; }
 
     // the forecast became better than the rule, or worse
     void forecast(bool better)
     {
         if (better == able) return;
-        able = better; drop_test(); drop_control(); if (better) for (unsigned i = 0u; i < CASES; ++i) { move[i] = FORECAST; vain[i] = 0u; }
-        choose();
+        able = better;
+        for (scene &k : of) { if (k.trial != 0u && ((k.trial - 1u) | k.other) >= FORE) drop(k); if (k.best >= FORE) k.alone = tally{}; }
+        broken();
     }
 
-    // a picture is there: when, when its step began, how long its frame stood in a queue, and how long the neural card had nothing to do before it
+    // a picture is there: when, when its step began, and how long the neural card had nothing to do before it
     // answers with 1 + what happened (a change is in `out`), or 0
-    unsigned picture(double t, double start, double waits, double idle, change &out)
+    unsigned picture(double t, double start, double idle, change &out)
     {
         const double d = t - last_t, b = start - last_start, age = t - start;
-        const bool follows = last_t != 0.0;
+        const bool follows = last_t != 0.0; auto most = [](double v, double top) { return v < top ? v : top; };
         last_t = t; last_start = start; ++n;
         if (follows && (d > 100.0 || d <= 0.0 || b > 100.0 || b <= 0.0 || age <= 0.0 || age > 300.0)) spoilt = true;   // a hitch, a menu: this block says nothing
-        else if (follows && n > SETTLE) { ++m; s_wait += waits; s_every += d; s_off += std::fabs(d - b); s_un += std::fabs(d - last_d); s_idle += idle; }
+        else if (follows && n > SETTLE) { ++m; s_age += most(age, ODD_AGE); s_every += d; s_off += most(std::fabs(d - b), ODD_STEP); s_un += most(std::fabs(d - last_d), ODD_STEP); s_idle += most(idle, ODD_IDLE); }
         last_d = follows ? d : 0.0;
         if (n < BLOCK) return 0u;
         const bool good = !spoilt && m != 0u; const double k = m != 0u ? 1.0 / m : 0.0;
-        const sums s = { (float)(s_wait * k), (float)(s_idle * k), (float)(s_off * k), (float)(s_un * k) }; const double every = s_every * k;
-        n = m = 0u; s_wait = s_every = s_off = s_un = s_idle = 0.0; spoilt = false;
-        if (good) return ended(s, (double)s.idle / every, out);
-        have = have_usual = control = false; turn &= 2u; choose(); return 0u;                    // the pair begins again
+        const sums s = { (float)(s_age * k), (float)(s_idle * k), (float)(s_off * k), (float)(s_un * k), (float)(s_every * k) };
+        n = m = 0u; s_age = s_every = s_off = s_un = s_idle = 0.0; spoilt = false;
+        if (good) return ended(s, (double)s.idle / (double)s.every, out);
+        broken(); return 0u;
     }
 
     unsigned ended(const sums &s, double idle, change &out)
@@ -183,59 +238,52 @@ struct tuner
         unsigned said = 0u;
         idle_usual += 0.2 * (idle - idle_usual);
         const unsigned is = kase == NEURAL_LIMIT ? (idle_usual > 0.16 ? GAME_LIMIT : NEURAL_LIMIT) : (idle_usual < 0.08 ? NEURAL_LIMIT : GAME_LIMIT);
-        if (is != kase) { kase = is; drop_test(); drop_control(); choose(); return 0u; }
-        if (control)
-        {   // the block with the rule alone is over: held against the one before it
-            control = false;
-            if (have_usual)
-            {
-                add(cost(usual) - cost(s), gn, gm, gv); const float a[4] = { usual.waits - s.waits, usual.idle - s.idle, usual.off - s.off, usual.uneven - s.uneven };
-                for (unsigned i = 0u; i < 4u; ++i) gs[i] += a[i];
-                if (gn >= (double)FEW && gm > WORTH && sure(gn, gm, gv) > CLEAR)
-                {   // it is worse than what it started from
-                    out = { UNDONE, 0u, best[kase], kase, 0.0f, brings() }; best[kase] = 0u; vain[kase] = 0u; drop_control(); said = 1u + UNDONE;
-                }
+        if (is != kase) { broken(); kase = is; broken(); return 0u; }                             // what is known of this case waits for it to come back
+        scene &k = of[kase];
+        if (control) { control = false; rule = s; waiting = have_usual; have_usual = false; choose(); return 0u; }
+        const bool best = now == plain(k.best); ++k.since;
+        if (best && waiting)
+        {
+            const sums both = { .5f * (usual.delay + s.delay), .5f * (usual.idle + s.idle), .5f * (usual.off + s.off), .5f * (usual.uneven + s.uneven), .5f * (usual.every + s.every) };
+            k.alone.add(both, rule); whole.add(both, rule);
+            if (k.alone.n >= (double)FEW && k.alone.mean > WORTH && k.alone.sure() > CLEAR)
+            {   // it is worse than the rule alone
+                out = { UNDONE, 0u, k.best, kase, 0.0f, k.alone.each() }; k.best = 0u; k.vain = 0u; k.move = CLOSER; k.alone = tally{}; drop(k); said = 1u + UNDONE;
             }
         }
-        else if (trial != 0u)
+        waiting = false; have_usual = best; usual = s;
+        if (k.trial != 0u)
         {   // there, back, back, there: what drifts cancels
-            const bool tried = turn == 1u || turn == 2u;
-            if (!have) { first = s; have = true; }
+            const bool tried = k.turn == 1u || k.turn == 2u;
+            if (!k.have) { k.first = s; k.have = true; }
             else
             {
-                const sums &x = tried ? s : first, &y = tried ? first : s; const float a[4] = { x.waits - y.waits, x.idle - y.idle, x.off - y.off, x.uneven - y.uneven };
-                add(cost(x) - cost(y), dn, dm, dv); for (unsigned i = 0u; i < 4u; ++i) sd[i] += a[i];
-                have = false;
-                const double z = sure(dn, dm, dv); const bool yes = dn >= (double)FEW && dm < -WORTH && z < -CLEAR, no = dn >= (double)FEW && dm > 0.0 && z > 0.7;
-                if (yes || no || dn >= (double)MANY)
+                k.test.add(tried ? s : k.first, tried ? k.first : s); k.have = false;
+                const tally &d = k.test; const double z = d.sure(); const bool yes = d.n >= (double)FEW && d.mean < -WORTH && z < -CLEAR, no = d.n >= (double)FEW && d.mean > 0.0 && z > 1.0;
+                if (yes || no || d.n >= (double)MANY)
                 {
-                    const float k = (float)(1.0 / dn); out = { yes ? KEPT : DROPPED, other, trial - 1u, kase, 0.0f, { (float)sd[0] * k, (float)sd[1] * k, (float)sd[2] * k, (float)sd[3] * k } };
-                    if (yes) { best[kase] = trial - 1u; vain[kase] = 0u; drop_control(); if (move[kase] == FORECAST) move[kase] = TIGHTER; }
-                    else { move[kase] = (move[kase] + 1u) % MOVES; if (vain[kase] < 9u) ++vain[kase]; }
-                    quiet[kase] = 0u; drop_test(); choose(); return 1u + out.what;
+                    out = { yes ? KEPT : DROPPED, k.other, k.trial - 1u, kase, 0.0f, d.each() };
+                    if (yes) { k.best = k.trial - 1u; k.vain = 0u; k.alone = tally{}; have_usual = false; if (k.move == FORECAST) k.move = CLOSER; }
+                    else { k.move = (k.move + 1u) % MOVES; if (k.vain < 9u) ++k.vain; }
+                    k.quiet = 0u; drop(k); choose(); return 1u + out.what;
                 }
             }
-            turn = (turn + 1u) & 3u;
+            k.turn = (k.turn + 1u) & 3u;
         }
-        else
+        else if (++k.quiet >= (k.vain < MOVES ? 8u : 24u << (k.vain - MOVES > 4u ? 4u : k.vain - MOVES)))                          // everything tried in vain: ever more rarely
         {
-            usual = s; have_usual = true; ++quiet[kase];
-            if (best[kase] != 0u && ++blocks % (CONTROL - 1u) == 0u) control = true;
-            else if (quiet[kase] >= (vain[kase] < MOVES ? 2u : 24u << (vain[kase] - MOVES > 4u ? 4u : vain[kase] - MOVES)))      // everything tried in vain: ever more rarely
+            const unsigned b = k.best; k.quiet = 0u;
+            for (unsigned i = 0u; i < MOVES; ++i, k.move = (k.move + 1u) % MOVES)
             {
-                const unsigned b = best[kase]; quiet[kase] = 0u;
-                for (unsigned i = 0u; i < MOVES; ++i, move[kase] = (move[kase] + 1u) % MOVES)
-                {
-                    const unsigned to = move[kase] == FORECAST ? (able ? b ^ FORE : b) : move[kase] == TIGHTER ? (b % FORE + 1u < STEPS ? b + 1u : b) : (b % FORE > 0u ? b - 1u : b);
-                    if (to == b) continue;
-                    drop_test(); other = b; trial = 1u + to; break;
-                }
+                const unsigned to = k.move == FORECAST ? (able ? b ^ FORE : b) : k.move == CLOSER ? (b % FORE + 1u < STEPS ? b + 1u : b) : (b % FORE > 1u ? b - 1u : b);
+                if (to == b) continue;
+                drop(k); k.other = b; k.trial = 1u + to; break;
             }
         }
+        const bool clear = k.alone.n >= (double)FEW && std::fabs(k.alone.sure()) > CLEAR;
+        if (have_usual && plain(k.best) != 0u && (k.trial == 0u || (k.turn == 0u && !k.have)) && k.since >= (clear || k.alone.n > (double)MANY ? RARELY : OFTEN)) { k.since = 0u; control = true; }
         choose(); return said;
     }
-
-    sums brings() const { const double k = gn > 0.0 ? 1.0 / gn : 0.0; return { (float)(gs[0] * k), (float)(gs[1] * k), (float)(gs[2] * k), (float)(gs[3] * k) }; }
 };
 
 struct ai
@@ -249,18 +297,21 @@ struct ai
     net mind; facts f{};
     float m1[NUMBERS] = {}, m2[NUMBERS] = {}; double b1 = 1.0, b2 = 1.0;                       // Adam
     float kx[KEEP][INPUTS] = {}, ky[KEEP] = {}; unsigned kept = 0u; unsigned dice = 12345u;
-    struct way { unsigned long long seq = 0ull; double t = 0.0, said = 0.0, in = 0.0, hold = 0.0, rule = 0.0, own = 0.0, waits = -1.0, idle = 0.0; float x[INPUTS] = {}; bool asked = false, ok = false; };
+    struct way { unsigned long long seq = 0ull; double t = 0.0, said = 0.0, in = 0.0, hold = 0.0, rule = 0.0, own = 0.0, idle = 0.0; float x[INPUTS] = {}; bool asked = false, ok = false, bound = false, taken = false; };
     way at[N];
     unsigned long long newest = 0ull, got = 0ull;           // steps begun, and the newest of them across the link
     double processor = 0.0, held = 0.0, miss = 1.0, off0 = 0.0, off1 = 0.0, t0 = 0.0; float share[KINDS] = {};
     unsigned judged = 0u, wait = FIRST; tuner tune; double clock = 0.0;
+
+    static constexpr double LATE = 4.0, PUSH = 0.1, LEAST = -8.0, MOST = 16.0, USUAL = 8.0;        // one frame in LATE may come too late; ms the margin moves for one that did not; its limits, and where it begins
+    double margin = USUAL, late = 0.0; bend queue;
 
     void reset()                                            // a new stream: the times are void, what was learned is not
     {
         const bool o = on; const unsigned long long before = f.before + f.seen; const unsigned runs = f.runs;
         for (way &w : at) w = way{};
         newest = got = 0ull; processor = held = off0 = off1 = t0 = 0.0; miss = 1.0; judged = 0u; kept = 0u;
-        tune.reset(); clock = 0.0; const pacing keep = f.show; f = facts{}; f.show = keep; show(); f.before = before; f.runs = runs; on = o; wait = before != 0ull ? KNOWN : FIRST;
+        tune.reset(); clock = 0.0; const pacing keep = f.show; f = facts{}; f.show = keep; show(); f.before = before; f.runs = runs; on = o; if (margin < LEAST || margin > MOST) margin = USUAL; late = 0.0; queue = bend{}; wait = before != 0ull ? KNOWN : FIRST;
         if (before == 0ull) { mind.fresh(); for (unsigned i = 0u; i < NUMBERS; ++i) m1[i] = m2[i] = 0.0f; b1 = b2 = 1.0; }
     }
 
@@ -268,23 +319,26 @@ struct ai
     const way *find(unsigned long long s) const { const way &w = at[s % N]; return s != 0ull && w.seq == s ? &w : nullptr; }
 
     void note(const change &c) { change &l = f.log[f.changes % 12u]; ++f.changes; l = c; l.minute = (float)((clock - t0) / 60000.0); }
-    void show() { f.kase = tune.kase; f.using_now = tune.now; f.trying = tune.trial; f.control = tune.control ? 1u : 0u; for (unsigned i = 0u; i < CASES; ++i) f.best[i] = tune.best[i]; f.brings = tune.brings(); f.pairs = (std::uint32_t)tune.gn; }
+    void show() { f.kase = tune.kase; f.using_now = tune.now; f.trying = tune.of[tune.kase].trial; f.control = tune.control ? 1u : 0u; for (unsigned i = 0u; i < CASES; ++i) f.best[i] = tune.of[i].best; f.brings = tune.whole.each(); f.pairs = (std::uint32_t)tune.whole.n; f.margin = (float)margin; f.too_late = (float)late; f.bend = queue.known() ? (float)queue.at() : 0.0f; }
 
     // the neural card begins with step s at t, after it had nothing to do for `idle`. A frame that is not in `copy` ms before that keeps it waiting for its copy
     void taken(unsigned long long s, double t, double idle, double copy)
     {
         if (!on || s == 0ull || at[s % N].seq != s) return;
-        way &w = at[s % N]; const way *const b = find(s - 1ull); if (w.in <= 0.0 || w.said <= 0.0) return;
-        const double behind = b != nullptr && b->in > w.said ? b->in - w.said : 0.0;                 // the frame before it was still on the game's card
-        w.waits = (t > w.in ? t - w.in : 0.0) + behind; w.idle = (idle > 0.0 ? idle : 0.0) + (w.in + copy > t ? (w.in + copy > t + copy ? copy : w.in + copy - t) : 0.0);
+        way &w = at[s % N]; if (w.in <= 0.0 || w.said <= 0.0) return;
+        const double early = t - (idle > 0.0 ? idle : 0.0) - w.in; late += ((early < copy ? 1.0 : 0.0) - late) / 400.0;
+        const double need = copy + LADDER[tune.now % FORE].spare;
+        if (tune.now % FORE == 0u) {} else if (w.bound && early < need) margin += PUSH * (LATE - 1.0); else if (early >= need) margin -= PUSH;       // too late: only where it was this margin that said when to begin
+        margin = margin < LEAST ? LEAST : margin > MOST ? MOST : margin;
+        w.taken = true; w.idle = (idle > 0.0 ? idle : 0.0) + (w.in + copy > t ? (w.in + copy > t + copy ? copy : w.in + copy - t) : 0.0);
     }
 
     // the picture of step s is on its way to the screen
     void pictured(unsigned long long s, double t)
     {
-        const way *const w = on ? find(s) : nullptr; if (w == nullptr || w->waits < 0.0) return;
+        const way *const w = on ? find(s) : nullptr; if (w == nullptr || !w->taken) return;
         clock = t; change c{};
-        if (const unsigned what = tune.picture(t, w->t, w->waits, w->idle, c)) { note(c); if (what != 1u + UNDONE) ++f.tests; if (what == 1u + KEPT) ++f.kept; }
+        if (const unsigned what = tune.picture(t, w->t, w->idle, c)) { note(c); if (what != 1u + UNDONE) ++f.tests; if (what == 1u + KEPT) ++f.kept; }
         show();
     }
 
@@ -316,12 +370,13 @@ struct ai
     double guess(const float *x, double lead) const { double d = (double)mind.run(x) * UNIT; return lead + (d > LIMIT ? LIMIT : d < -LIMIT ? -LIMIT : d); }
 
     // step number s began at t after a hold. d: how much earlier it began than the rule alone would have had it
-    void began(unsigned long long s, double t, double hold, double rule, const float *x, double d)
+    // bound: it was the margin that held it, and nothing else would have
+    void began(unsigned long long s, double t, double hold, double rule, const float *x, double d, bool bound = false)
     {
         if (!on) return;
         if (t0 == 0.0) t0 = t;
         const way *const l = find(newest);
-        way &w = at[s % N]; w = way{}; w.seq = s; w.t = t; w.hold = hold; w.rule = rule; w.asked = asked();
+        way &w = at[s % N]; w = way{}; w.seq = s; w.t = t; w.hold = hold; w.rule = rule; w.asked = asked(); w.bound = bound;
         w.ok = rule > 0.0 && got + 6ull > s && got > 3ull && l != nullptr && t - l->t < 100.0;       // not after a stall
         std::memcpy(w.x, x, sizeof w.x); w.own = guess(x, rule);
         held += 0.05 * (hold - held); newest = s;
@@ -347,6 +402,7 @@ struct ai
         if (!on || s == 0ull || at[s % N].seq != s) return;
         way &w = at[s % N]; w.in = t; if (s > got) got = s;
         const double l = t - w.t;
+        if (const way *const b = find(s - 1ull)) if (b->in > 0.0 && w.said > 0.0 && b->t > 0.0 && w.t - b->t < 100.0) queue.learn(w.t - b->in, t - b->in);
         if (!w.ok || l <= 0.0 || l > 250.0 || std::fabs(l - w.rule) > 60.0) return;               // a hitch teaches nothing
         const double e0 = std::fabs(l - w.rule), e1 = std::fabs(l - w.own);
         ++judged; const double k = judged < 400u ? 1.0 / judged : 1.0 / 400.0;
@@ -358,7 +414,7 @@ struct ai
 
     void go(std::uint32_t to, double t)
     {
-        f.state = to; clock = t; change c{}; c.what = to == BETTER_ONE ? PASSED : FAILED; c.d.waits = (float)off0; c.d.idle = (float)off1; note(c); tune.forecast(to == BETTER_ONE);
+        f.state = to; clock = t; change c{}; c.what = to == BETTER_ONE ? PASSED : FAILED; c.d.delay = (float)off0; c.d.idle = (float)off1; note(c); tune.forecast(to == BETTER_ONE);
     }
 
     void judge(double t)
@@ -403,14 +459,15 @@ struct ai
     }
 
     static std::uint32_t sum_of(const memory &m) { std::uint32_t h = 2166136261u; const unsigned char *p = reinterpret_cast<const unsigned char *>(m.w); for (std::size_t i = 0; i < sizeof m.w; ++i) h = (h ^ p[i]) * 16777619u; for (std::uint32_t b : m.best) h = (h ^ b) * 16777619u; return h ^ (std::uint32_t)m.seen; }
-    void keep(memory &m) const { m.magic = MAGIC; m.numbers = NUMBERS; m.seen = f.seen + f.before; m.runs = f.runs + 1u; std::memcpy(m.w, mind.w, sizeof m.w); for (unsigned i = 0u; i < CASES; ++i) m.best[i] = tune.best[i]; m.sum = sum_of(m); }
+    void keep(memory &m) const { m.magic = MAGIC; m.numbers = NUMBERS; m.seen = f.seen + f.before; m.runs = f.runs + 1u; std::memcpy(m.w, mind.w, sizeof m.w); for (unsigned i = 0u; i < CASES; ++i) m.best[i] = tune.of[i].best | (std::uint32_t)(margin * 10.0 + 0.5) << 8; m.sum = sum_of(m); }
     // before reset(). false: not its own, or damaged - it starts from nothing
     bool recall(const memory &m)
     {
         if (m.magic != MAGIC || m.numbers != NUMBERS || m.seen == 0ull || m.sum != sum_of(m)) return false;
         for (float v : m.w) if (!(std::fabs(v) < 50.0f)) return false;
-        for (std::uint32_t b : m.best) if (b >= STYLES) return false;
-        for (unsigned i = 0u; i < CASES; ++i) tune.best[i] = m.best[i];
+        for (std::uint32_t b : m.best) if ((b & 255u) >= STYLES || (b >> 8) > (std::uint32_t)(MOST * 10.0)) return false;
+        for (unsigned i = 0u; i < CASES; ++i) tune.of[i].best = (m.best[i] >> 8) != 0u ? m.best[i] & 255u : START;
+        margin = (m.best[0] >> 8) != 0u ? 0.1 * (m.best[0] >> 8) : USUAL;
         std::memcpy(mind.w, m.w, sizeof mind.w); f = facts{}; f.before = m.seen; f.runs = m.runs;
         for (unsigned i = 0u; i < NUMBERS; ++i) m1[i] = m2[i] = 0.0f;
         b1 = b2 = 1.0;
