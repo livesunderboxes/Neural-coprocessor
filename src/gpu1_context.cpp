@@ -61,6 +61,7 @@
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "ahead.hpp"      // PK10: ShowAhead=1. Off unless set
 #include "card_jobs.hpp"      // PK18: CardTimes=1
+#include "hide_game.hpp"      // PK23: HideGame, QueueFirst
 #include "unpack_first.hpp"   // PK14: with ShowAhead=1, the unpacking in front of it
 #include "live_line.hpp"  // PK11: LiveTrace=1. Off unless set
 #include "live_layout.hpp"
@@ -9456,6 +9457,7 @@ namespace
         double ts_max[TS_MARKS - 1] = {};
         unsigned long long ts_n = 0;
         ID3D12CommandQueue *nq = nullptr;
+        ID3D12CommandQueue *nq_other = nullptr; bool nq_first = false;   // PK23 (QueueFirst): the same with high priority. The two change places between two frames
         ID3D12CommandAllocator *na = nullptr;
         ID3D12GraphicsCommandList *nl = nullptr;
         ID3D12Fence *nf = nullptr;
@@ -12232,6 +12234,8 @@ namespace {
         if (s.nf  != nullptr) { s.nf->Release();  s.nf = nullptr; }
         if (s.nl  != nullptr) { s.nl->Release();  s.nl = nullptr; }
         if (s.na  != nullptr) { s.na->Release();  s.na = nullptr; }
+        mgpu::hidegame::disarm();   // PK23
+        if (s.nq_other != nullptr) { s.nq_other->Release(); s.nq_other = nullptr; } s.nq_first = false;   // PK23
         if (s.nq  != nullptr) { s.nq->Release();  s.nq = nullptr; }
         if (s.gate_ev != nullptr) { CloseHandle(s.gate_ev); s.gate_ev = nullptr; }
         if (s.tsread != nullptr) { s.tsread->Release(); s.tsread = nullptr; }
@@ -22203,6 +22207,16 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 }
             }
             if (SUCCEEDED(h)) mgpu::jobs::arm(s.nq, ini_read_sr_int("CardTimes", 0, 0, 1) == 1);   // PK18
+            if (SUCCEEDED(h))
+            {   // PK23
+                const int hide = ini_read_sr_int("HideGame", 0, 0, 2), ahead = ini_read_sr_int("QueueFirst", 0, 0, 2);
+                if (ahead != 0 && s.nq_other == nullptr)
+                {
+                    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT; qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+                    if (FAILED(ndev->CreateCommandQueue(&qd, IID_PPV_ARGS(&s.nq_other)))) s.nq_other = nullptr;
+                }
+                mgpu::hidegame::arm(hide, ahead, s.nq_other != nullptr, ini_read_sr_int("CardTimes", 0, 0, 1) == 1);
+            }
             // PK1: both halves or neither. Nothing has been produced yet, so the staging ring can simply be built again raw.
             // PK5 is decided with it: the two are independent, and one of them failing leaves the other as it is.
             const bool pk_enc = SUCCEEDED(h) && mgpu::pack::enc_active(), lanes_enc = SUCCEEDED(h) && mgpu::lanes::enc_active();
@@ -25950,6 +25964,11 @@ void stream_poll()
         LARGE_INTEGER pk8_t0{}, pk8_t1{};
         QueryPerformanceCounter(&pk8_t0);
         mgpu::cpu::here("the bridge thread");  // PK8
+        if (run_nr && s.nq_other != nullptr && mgpu::hidegame::first() != s.nq_first && s.nf->GetCompletedValue() >= (UINT64)s.nf_value)
+        {   // PK23: between two frames, when everything handed to the one queue has run
+            std::swap(s.nq, s.nq_other); s.nq_first = !s.nq_first;
+            mgpu::unpackfirst::use(s.nq); mgpu::fgahead::use(s.nq);
+        }
         HRESULT h = s.na->Reset();
         if (SUCCEEDED(h)) h = s.nl->Reset(s.na, nullptr);
         if (SUCCEEDED(h))
@@ -28722,7 +28741,12 @@ void stream_poll()
 
         // D1: one checker, two callers. See seal_consume.
         seal_consume(s, f, slot, run_nr, use_cq, ii);
-        if (run_nr) mgpu::jobs::done();   // PK18
+        if (run_nr)
+        {
+            mgpu::jobs::done();   // PK18
+            double all_ms = 0.0, wait_ms = 0.0; bool made = false;
+            if (mgpu::jobs::latest(all_ms, wait_ms, made)) mgpu::hidegame::frame(all_ms, wait_ms, made);   // PK23
+        }
         s.consumed = f;
         if (mgpu::t119::perf_active()) { mgpu::perf::job_end(s.produced); mgpu::perf::periodic(s.consumed); }   // R300e1
     }

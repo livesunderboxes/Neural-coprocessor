@@ -40,5 +40,6 @@ bool shows();                                                    // one load
 void show_begin(ID3D12GraphicsCommandList *cl, ID3D12Device *dev, ID3D12CommandQueue *queue);
 void show_end(ID3D12GraphicsCommandList *cl);
 void release();                                                  // after the last list has run
+bool latest(double &all, double &wait, bool &frames);             // PK23: the frame done() read last, once; false: none since
 bool last(shares &s);                                            // the last window; false: none yet
 }

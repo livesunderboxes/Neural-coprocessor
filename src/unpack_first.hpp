@@ -19,5 +19,6 @@ namespace mgpu::unpackfirst
 {
 ID3D12GraphicsCommandList *begin(ID3D12CommandQueue *queue);     // open list on the queue's own device; null when that cannot be
 bool submit(ID3D12Fence *copied, unsigned long long value);      // behind `copied` reaching `value`. false: nothing was run
+void use(ID3D12CommandQueue *queue);                              // PK23: another queue of the same device from the next list on. Only when all lists before have run
 void release();                                                  // waits (bounded) for the last list
 }

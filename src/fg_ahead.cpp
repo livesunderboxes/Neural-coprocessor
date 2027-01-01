@@ -118,6 +118,8 @@ void summary(char *out, size_t n)
              g_lists, g_busy, g_failed);
 }
 
+void use(ID3D12CommandQueue *queue) { if (g_queue == nullptr || queue == nullptr || g_queue == queue) return; queue->AddRef(); g_queue->Release(); g_queue = queue; }
+
 void release()
 {
     if (g_fence != nullptr && g_fence_value != 0ull && g_fence->GetCompletedValue() < g_fence_value)

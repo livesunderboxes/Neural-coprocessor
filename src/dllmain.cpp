@@ -107,6 +107,7 @@
 
 #include "adapter.hpp"
 #include "diag.hpp"
+#include "hide_game.hpp"     // PK23: HideGame
 #include "gpu1_context.hpp"
 #include "nr16.hpp"       // R219-2: the panel reads the 16-bit keys with nr16's reader
 #include "residual.hpp"   // R319a: one relaxed load, to word the x2 line
@@ -403,6 +404,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     if (swapchain != nullptr && !mgpu::strace::is_bridge_thread() && !mgpu::chain::own_call())   // R353: the game's chain, not ours (R369: nor our own live SetColorSpace1 on the pacing thread)
     {
         g_r353_game_chain.store(reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())), std::memory_order_relaxed);
+        mgpu::hidegame::chain_changed();   // PK23
         r353_note_colour_space(swapchain);
     }
     // DX11 probe: a D3D11 game swap chain only (the bridge's own chain is
@@ -3616,6 +3618,10 @@ static void on_present(reshade::api::command_queue *queue,
     if (swapchain != nullptr &&
         reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) == g_r353_game_chain.load(std::memory_order_relaxed))
         mgpu::fg::game_present_mark();
+    // PK23 (HideGame): which part of its picture the game's chain shows. One relaxed load with the key absent.
+    if (swapchain != nullptr &&
+        reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())) == g_r353_game_chain.load(std::memory_order_relaxed))
+        mgpu::hidegame::present(reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())));
     // DX11 probe: one load when off. The immediate context and the current
     // back buffer, as natives; the module holds no ReShade type.
     if (swapchain != nullptr && queue != nullptr && mgpu::dx11probe::on())

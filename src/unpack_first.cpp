@@ -63,6 +63,8 @@ bool submit(ID3D12Fence *copied, unsigned long long value)
     return true;
 }
 
+void use(ID3D12CommandQueue *queue) { if (g_q == nullptr || queue == nullptr || g_q == queue) return; queue->AddRef(); g_q->Release(); g_q = queue; }
+
 void release()
 {
     if (g_f != nullptr && g_n != 0ull && g_f->GetCompletedValue() < g_n)

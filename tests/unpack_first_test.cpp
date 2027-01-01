@@ -27,8 +27,10 @@ int main()
     ID3D12CommandAllocator *a[2]; ID3D12GraphicsCommandList *l[2]; for (int i = 0; i < 2; ++i) { dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a[i])); dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, a[i], nullptr, IID_PPV_ARGS(&l[i])); l[i]->Close(); }
     auto turn = [&](ID3D12GraphicsCommandList *c, ID3D12Resource *r, D3D12_RESOURCE_STATES x, D3D12_RESOURCE_STATES y) { D3D12_RESOURCE_BARRIER b{}; b.Transition.pResource = r; b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES; b.Transition.StateBefore = x; b.Transition.StateAfter = y; c->ResourceBarrier(1, &b); };
     int run[2] = {}, right[2] = {};
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH; ID3D12CommandQueue *other = nullptr; check(SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&other))), "a second queue, of high priority"); int switched = 0;
     for (int mode = 0; mode < 2; ++mode) for (unsigned long long f = 1; f <= 40; ++f)
     {   // mode 0: unpacked with the evaluate, as it was. mode 1: first
+        if (mode == 1 && f % 6 == 0) { ID3D12CommandQueue *x = q; q = other; other = x; mgpu::unpackfirst::use(q); ++switched; }   // PK23: between two frames the frame's queue changes
         const unsigned ii = (unsigned)(f & 1u); const unsigned long long v = mode * 40ull + f; const unsigned stamp = (unsigned)(1000 * mode + f);
         auto unpack = [&](ID3D12GraphicsCommandList *c) { turn(c, unpacked[ii], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST); c->CopyBufferRegion(unpacked[ii], 0, packed[ii], 0, 65536); turn(c, unpacked[ii], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON); };
         bool first = false; if (mode == 1) { ID3D12GraphicsCommandList *const c = mgpu::unpackfirst::begin(q); if (c != nullptr) { check(mgpu::unpackfirst::begin(q) == nullptr || f > 1, "one list at a time"); unpack(c); first = mgpu::unpackfirst::submit(copied, v); } }
@@ -41,7 +43,7 @@ int main()
         ++run[mode]; right[mode] += out[ii][0] == stamp && out[ii][16383] == stamp; if (mode == 0 && f > 2 && out[ii][0] != stamp - 2) ++bad;
     }
     printf("  shown ahead was this frame: unpacked with the evaluate %d of %d, unpacked first %d of %d\n", right[0], run[0], right[1], run[1]);
-    check(right[0] == 0, "with the evaluate it is always the frame two before"); check(right[1] == run[1], "first, it is always this frame");
+    check(right[0] == 0, "with the evaluate it is always the frame two before"); check(right[1] == run[1], "first, it is always this frame"); check(switched == 6, "also when the queue changes between frames");
     mgpu::unpackfirst::release(); check(mgpu::unpackfirst::begin(q) != nullptr, "it can be made again"); mgpu::unpackfirst::release();
     if (iq != nullptr) { const UINT64 n = iq->GetNumStoredMessages(); unsigned e = 0; for (UINT64 i = 0; i < n; ++i) { SIZE_T z = 0; iq->GetMessage(i, nullptr, &z); std::vector<char> m(z); auto *p = (D3D12_MESSAGE *)m.data(); iq->GetMessage(i, p, &z); if (p->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) { ++e; if (e < 6) printf("  %s\n", p->pDescription); } } check(e == 0, "the debug layer has no complaint"); }
     printf(bad ? "%d FAILED\n" : "RESULT: all good\n", bad); return bad != 0;

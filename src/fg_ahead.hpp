@@ -54,5 +54,6 @@ bool done(unsigned long long value);
 bool wait(unsigned long long value, unsigned ms);
 
 void summary(char *out, size_t n);
+void use(ID3D12CommandQueue *queue);   // PK23: another queue of the same device from the next list on. Only when all lists before have run
 void release();
 }

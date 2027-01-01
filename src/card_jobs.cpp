@@ -19,6 +19,7 @@ double g_gpu_ms = 0.0, g_qpc_ms = 0.0;                   // a tick of each clock
 const unsigned KEEP = 64u; double g_behind[KEEP] = {}; unsigned g_bn = 0u;   // seen done less the end on the card's clock, of the last frames
 struct window { double v[12] = {}; unsigned n = 0u; } g_w;
 std::mutex g_m; shares g_last{}; bool g_have = false;
+double g_all = 0.0, g_wait = 0.0; bool g_gen = false, g_new = false;     // PK23: of the frame done() read last
 
 // the presents: a ring of their own. Eight later one has long run
 const unsigned RING = 8u;
@@ -116,6 +117,7 @@ void done()
     v[4] = gap; v[10] = t - at_[LIST1];
     bool sound = all > 0.0 && all < 200.0; for (unsigned i = 1u; i < 11u; ++i) if (!(v[i] > -1.0) || v[i] > 200.0) sound = false;   // the clocks agree to a few hundredths; more is a wrapped or a stale one
     if (!sound) return;
+    g_all = all; g_wait = v[1]; g_gen = fr; g_new = true;
     for (unsigned i = 0u; i < 11u; ++i) g_w.v[i] += v[i];
     if (++g_w.n < 1200u) return;
     tell(); g_w = window{};
@@ -157,9 +159,10 @@ void release()
 {
     // The presents' heap stays: their thread may be in between. It is made once, for a device that lives as long as the add-on.
     if (g_on && g_w.n >= 100u) tell();
-    g_on = false; g_shows.store(false, std::memory_order_release); g_w = window{}; g_seen = 0u;
+    g_on = g_new = false; g_shows.store(false, std::memory_order_release); g_w = window{}; g_seen = 0u;
     drop(g_heap); drop(g_read);
 }
 
+bool latest(double &all, double &wait, bool &frames) { if (!g_new) return false; g_new = false; all = g_all; wait = g_wait; frames = g_gen; return true; }
 bool last(shares &s) { std::lock_guard<std::mutex> lk(g_m); s = g_last; return g_have; }
 }

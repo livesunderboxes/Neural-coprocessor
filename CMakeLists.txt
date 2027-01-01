@@ -64,6 +64,7 @@ add_library(mgpu_bridge SHARED
     src/lane_dump.cpp             # PK4: LaneDump=N - samples of the depth and vector lanes, a development aid (off by default)
     src/unpack_first.cpp          # PK14: with ShowAhead=1 a packed frame is unpacked by a list of its own, in front of it
     src/card_jobs.cpp             # PK18: CardTimes=1 - what every job of a frame takes on the neural card, read-only (off by default)
+    src/hide_game.cpp             # PK23: HideGame, QueueFirst - the game's own picture is kept back while the neural one covers it, tried out first (off by default)
     src/ahead.cpp                 # PK10: ShowAhead=1 - a frame is shown with the last change moved onto it, before its own evaluate (off by default)
     src/live_line.cpp             # PK11: LiveTrace=1 - the times of every frame in shared memory, for a program that draws them (off by default)
     src/tick_hook.cpp             # PK9: FrameCapTick=1 - the automatic cap holds where the game starts a step (off by default). A stub unless SafetyHook
