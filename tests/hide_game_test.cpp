@@ -34,9 +34,9 @@ int main()
     mgpu::hidegame::disarm(); present(); check(shows(1600, 680), "the stream ended: all of it");
     check(presents == turns && presents > 25u, "every Present was one, and the buffers took turns");
     // the trial, as the bridge drives it
-    mgpu::hidegame::arm(1, 1, true, true); unsigned small = 0, ahead = 0, all = 0; unsigned r = 12345u;
-    for (int i = 0; i < 6200; ++i) { const bool first = mgpu::hidegame::first(); if (i % 50 == 0) present(); const bool s = shows(50, 21); small += s; ahead += first; ++all; r = r * 1103515245u + 12345u; mgpu::hidegame::frame(25.0 + (r >> 16) % 100 * 0.01 - (first ? 1.0 : 0.0), 4.0, true); }
-    check(small > 1000u && ahead > 1000u, "both were tried"); check(mgpu::hidegame::first(), "our work first was kept"); present(); check(shows(1600, 680), "keeping the picture back saved nothing here, so it is shown again");
+    mgpu::hidegame::arm(1, 1, true, true); unsigned corner = 0, ahead = 0; unsigned r = 12345u;
+    for (int i = 0; i < 6200; ++i) { const bool first = mgpu::hidegame::first(); if (i % 50 == 0) present(); const bool s = shows(50, 21); corner += s; ahead += first; r = r * 1103515245u + 12345u; mgpu::hidegame::frame(25.0 + (r >> 16) % 100 * 0.01 - (first ? 1.0 : 0.0), 4.0, true); }
+    check(corner > 1000u && ahead > 1000u, "both were tried"); check(mgpu::hidegame::first(), "our work first was kept"); present(); check(shows(1600, 680), "keeping the picture back saved nothing here, so it is shown again");
     mgpu::hidegame::arm(1, 1, true, false); check(!mgpu::hidegame::first(), "without times nothing is tried");
     printf(bad ? "%d FAILED\n" : "RESULT: all good\n", bad); return bad != 0;
 }
