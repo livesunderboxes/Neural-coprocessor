@@ -45,6 +45,10 @@ int main()
     {   // a frame that is never handed over: the ones after it are one off, for DRIFT frames and no longer
         std::vector<frame> v(30000); for (size_t i = 3000; i < v.size(); i += 5000) v[i].lost = true; owner o; const count c = play(v, o); printf("six frames lost: %u right, %u wrong, %u none | %u drifts\n", c.right, c.wrong, c.none, o.drifts); check(c.wrong + c.none <= 6 * (owner::DRIFT + 1) && !o.off, "a lost frame shifts the ones after it for good");
     }
+    {   // a swap chain made again: three frames lost within four seconds, and none after that
+        std::vector<frame> v(20000); v[3000].lost = v[3080].lost = v[3160].lost = true; owner o; const count c = play(v, o); printf("three lost in a row: %u right, %u wrong, %u none | %u drifts\n", c.right, c.wrong, c.none, o.drifts); check(c.wrong + c.none <= 3 * (owner::DRIFT + 1) && !o.off, "three lost frames turn it off");
+        std::vector<frame> w(20000); for (size_t i = 3000; i < 5000; i += 60) w[i].lost = true; owner p; const count d = play(w, p); printf("a bad stretch: %u right, %u wrong, %u none | %s at the end\n", d.right, d.wrong, d.none, p.off ? "off" : "on"); check(!p.off && d.right > 15000, "it never comes back after a bad stretch");
+    }
     {   // two calls for every frame: it finds out and leaves it to the old way
         std::vector<frame> v(2000); for (frame &f : v) f.calls = 2; owner o; const count c = play(v, o); printf("two calls a frame: %s\n", o.off ? "off" : "still on"); check(o.off, "two calls a frame must turn it off"); (void)c;
         owner p; std::vector<frame> w(200); for (frame &f : w) f.calls = 2; play(w, p); check(p.off, "it takes too long to find out");

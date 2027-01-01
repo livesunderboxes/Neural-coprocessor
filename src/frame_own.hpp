@@ -12,7 +12,9 @@
 // was called for is for frame n + 1, whether n has been handed over or not.
 //
 // Two things can break that. A game that calls DLSS twice for a frame, and a frame that is never handed over. Both leave the calls ahead for good, while a game that
-// had to wait catches up at once: after DRIFT frames in a row it starts again from the frames, and after GIVE_UP times of that the bridge copies as it did before.
+// had to wait catches up at once: after DRIFT frames in a row it starts again from the frames, and the bridge copies as it did before when a
+// game turns out to call twice, for good, or after GIVE_UP new starts within SOON frames, for SOON frames. (It was three starts and for good at first. In the run of
+// 2027-01-01 17:15 the game made its swap chain again, lost three frames in four seconds over it, and went without this for the rest of the run.)
 // If the game was only late for that long, the count is one behind until it has caught up; the first frame without a call puts that right (one frame goes without).
 #include <atomic>
 
@@ -20,13 +22,13 @@ namespace mgpu::own
 {
 struct owner
 {
-    static const unsigned MOST = 2u, DRIFT = 16u, GIVE_UP = 3u; static constexpr unsigned long long SOON = 3600ull;
+    static const unsigned MOST = 2u, DRIFT = 16u, GIVE_UP = 8u; static constexpr unsigned long long SOON = 3600ull;
     std::atomic<unsigned long long> newest{0};              // the frame the last call was for
     std::atomic<bool> off{false};
     unsigned long long calls = 0ull, early = 0ull, refused = 0ull;      // written by the calling thread; read for the log
-    unsigned long long frames = 0ull, drifted_at = 0ull; unsigned run = 0u, drifts = 0u;       // written by the thread that hands over
+    unsigned long long frames = 0ull, drifted_at = 0ull; unsigned long long refused_then = 0ull; unsigned run = 0u, drifts = 0u, doubles = 0u; bool twice = false;       // written by the thread that hands over
 
-    void reset() { newest.store(0ull); off.store(false); calls = early = refused = frames = drifted_at = 0ull; run = drifts = 0u; }
+    void reset() { newest.store(0ull); off.store(false); calls = early = refused = frames = drifted_at = refused_then = 0ull; run = drifts = doubles = 0u; twice = false; }
 
     // A call. sealed: the last frame handed over. Returns the frame it is for; 0: none (too far ahead)
     unsigned long long called(unsigned long long sealed)
@@ -46,10 +48,17 @@ struct owner
     {
         ++frames;
         unsigned long long n = newest.load(std::memory_order_acquire);
+        if (off.load(std::memory_order_relaxed))
+        {   // it was only a bad stretch: try again after a while
+            if (twice || frames - drifted_at <= SOON) return false;
+            drifts = 0u; run = 0u; newest.store(f); off.store(false); return false;
+        }
         run = n > f ? run + 1u : 0u;
         if (run < DRIFT) return false;
         run = 0u; drifts = drifted_at != 0ull && frames - drifted_at > SOON ? 1u : drifts + 1u; drifted_at = frames;
-        if (drifts >= GIVE_UP) off.store(true);
+        if (refused - refused_then >= DRIFT / 2u) ++doubles; else doubles = 0u;
+        refused_then = refused; twice = doubles >= 2u;
+        if (twice || drifts >= GIVE_UP) off.store(true);
         newest.compare_exchange_strong(n, f);
         return true;
     }

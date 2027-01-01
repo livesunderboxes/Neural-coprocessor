@@ -22950,7 +22950,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     if (s.own_on.load(std::memory_order_relaxed) && s.own.newest.load(std::memory_order_relaxed) != 0ull)
     {   // PK21
         if (s.own.handed(fi))
-            mgpu::diag::warn(s.own.off.load() ? "[MGPU][PK21] MVecOwn: this game's DLSS calls do not go with its frames one for one. The vectors are copied when a frame is handed over, as before."
+            mgpu::diag::warn(s.own.off.load() ? (s.own.twice ? "[MGPU][PK21] MVecOwn: this game calls DLSS more than once for a frame. The vectors are copied when a frame is handed over, as before."
+                                                                : "[MGPU][PK21] MVecOwn: frames keep going missing. The vectors are copied when a frame is handed over, as before, for the next 3600 frames.")
                                               : "[MGPU][PK21] MVecOwn: the DLSS calls were ahead of the frames for too long, so a frame was never handed over. Counting starts again from here.");
         else if (s.own.frames % 1200ull == 0ull)
         {

@@ -128,6 +128,7 @@
 #include "mvec_extract.hpp"   // R280: the virtual velocity target (D3D12, no NGX contract) - own file pair, own keys
 #include "tex_census.hpp"     // R279: TexCensus=1 instrument, off by default (removable)    // R253: what a D3D11 title exposes for vectors, off unless MVecCensus=1 (section 13)
 #include "calibrator.hpp"
+#include "render_size.hpp"   // PK22: the size the game renders at
 #include "probe.hpp"
 #include "sl_probe.hpp"   // SL1
 #include "fg_gpu1.hpp"    // R392: the panel's live switches of the frame-generation discovery keys (ui_get / ui_set)
@@ -4081,25 +4082,31 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                             bool ready = !want_size;
                             if (want_size)
                             {
-                                mgpu::calibrator::table rt_t;
-                                if (mgpu::calibrator::read(rt_t) && rt_t.render_w != 0u && rt_t.render_h != 0u)
-                                { rw = rt_t.render_w; rh = rt_t.render_h; ready = true; }
-                                else if (mgpu::calibrator::read(rt_t) && rt_t.sub_w != 0u && rt_t.sub_h != 0u)
-                                { rw = rt_t.sub_w; rh = rt_t.sub_h; ready = true; }
-                                // R327 (E13): KCD2 fills Width/Height and OutWidth/OutHeight the other way round
-                                // (2560x1440 / 1485x835). A render size LARGER than the output is not a thing an
-                                // upscaler means, so in that one case the vector subrect (what the game rendered
-                                // into) is the render size. Every other table (equal, below, dynamic resolution,
-                                // DLAA, FG) reads exactly as before.
-                                if (ready && rt_t.display_w != 0u && rt_t.display_h != 0u &&
-                                    rw > rt_t.display_w && rh > rt_t.display_h &&
-                                    rt_t.sub_w != 0u && rt_t.sub_h != 0u && rt_t.sub_w <= rt_t.display_w && rt_t.sub_h <= rt_t.display_h)
+                                // PK22 (render_size.hpp): the size the game renders at. R327's swapped table is in there too.
+                                static unsigned pk22_waited = 0u;
+                                mgpu::calibrator::table rt_t{}; mgpu::rsize::facts pk22; mgpu::rsize::size pk22_s;
+                                if (mgpu::calibrator::read(rt_t))
                                 {
-                                    char sw[220];
-                                    snprintf(sw, sizeof sw, "[MGPU][R327] the table's render size %ux%u is larger than its output %ux%u (swapped fields): "
-                                                            "the vector subrect %ux%u is taken as the render size.", rw, rh, rt_t.display_w, rt_t.display_h, rt_t.sub_w, rt_t.sub_h);
+                                    pk22.render = { rt_t.render_w, rt_t.render_h }; pk22.display = { rt_t.display_w, rt_t.display_h }; pk22.sub = { rt_t.sub_w, rt_t.sub_h };
+                                    pk22.low_res = rt_t.mv_low_res != 0u;
+                                    reshade::api::device *const pd22 = runtime->get_device();
+                                    if ((rt_t.have & mgpu::calibrator::KEY_MVEC) != 0u && rt_t.mvec != 0ull && rt_t.sub_w != 0u)
+                                    {
+                                        pk22.called = true;
+                                        if (pd22 != nullptr && pd22->get_api() == reshade::api::device_api::d3d12)
+                                        { const reshade::api::resource_desc vd = pd22->get_resource_desc({ rt_t.mvec }); pk22.vectors = { vd.texture.width, vd.texture.height }; }
+                                    }
+                                    if (!pk22.called && (pk22.render.set() || pk22.sub.set())) ++pk22_waited;
+                                }
+                                const mgpu::rsize::why pk22_y = mgpu::rsize::choose(pk22, pk22_waited, pk22_s);
+                                if (pk22_y != mgpu::rsize::WAIT)
+                                {
+                                    rw = pk22_s.w; rh = pk22_s.h; ready = true;
+                                    char sw[330];
+                                    snprintf(sw, sizeof sw, "[MGPU][PK22] the game renders at %ux%u (%s) | its table: Width/Height %ux%u, OutWidth/OutHeight %ux%u, subrect %ux%u, vectors %ux%u | waited %u frame(s) for its first DLSS call", rw, rh,
+                                             pk22_y == mgpu::rsize::VECTORS ? "the subrect and the vectors say so, Width/Height does not" : pk22_y == mgpu::rsize::SWAPPED ? "R327: the table is the other way round" : pk22_y == mgpu::rsize::SUBRECT ? "the subrect; no Width/Height" : "its table",
+                                             pk22.render.w, pk22.render.h, pk22.display.w, pk22.display.h, pk22.sub.w, pk22.sub.h, pk22.vectors.w, pk22.vectors.h, pk22_waited);
                                     mgpu::diag::info(sw);
-                                    rw = rt_t.sub_w; rh = rt_t.sub_h;
                                 }
                             }
                             if (ready)

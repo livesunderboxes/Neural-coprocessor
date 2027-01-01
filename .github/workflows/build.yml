@@ -372,6 +372,8 @@ jobs:
           card_jobs_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\steady_age_test.cpp /Fe:steady_age_test.exe || exit /b 1
           steady_age_test.exe || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\render_size_test.cpp /Fe:render_size_test.exe || exit /b 1
+          render_size_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\frame_own_test.cpp /Fe:frame_own_test.exe || exit /b 1
           frame_own_test.exe || exit /b 1
           cl /nologo /std:c++17 /EHsc /O2 /W3 /I src tests\auto_cap_test.cpp /Fe:auto_cap_test.exe || exit /b 1
